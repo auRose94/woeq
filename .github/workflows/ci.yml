@@ -22,7 +22,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: dtolnay/rust-cache@1
+      - uses: dtolnay/rust-tool-cache@1
 
       - name: Formatting
         run: cargo fmt --check
@@ -49,7 +49,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: dtolnay/rust-cache@1
+      - uses: dtolnay/rust-tool-cache@1
 
       - uses: actions/setup-python@v5
         with:
