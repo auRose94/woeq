@@ -55,8 +55,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CPU torch, numpy and pytest
-        run: pip install --index-url https://download.pytorch.org/whl/cpu torch numpy pytest
+      - name: Install CPU torch, then numpy and pytest
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install numpy pytest
 
       - name: Build the module
         run: tools/build_python.sh
