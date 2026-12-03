@@ -1,0 +1,25 @@
+[package]
+name = "woeq"
+version = "0.1.0"
+edition = "2024"
+description = "Weights over Equations: a Rust decoder for .waeq equation-quantized model archives"
+readme = "README.md"
+license = "MIT"
+authors = ["Rosemary Mercury"]
+rust-version = "1.88"
+keywords = ["llm", "quantization", "pchip", "spline", "inference"]
+categories = ["algorithms", "concurrency", "science"]
+
+[workspace]
+members = ["py"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

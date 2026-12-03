@@ -1,0 +1,17 @@
+[package]
+name = "woeq-py"
+version = "0.1.0"
+edition = "2024"
+description = "WoEQ for Python: decodes .waeq archives into tensors Python already owns"
+license = "MIT"
+authors = ["Rosemary Mercury"]
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "woeq_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.29", features = ["extension-module"] }
+woeq = { path = ".." }

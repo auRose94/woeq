@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The golden files hold bits, not tolerances: two architectures prove the
+        # arithmetic is ordered the same way wherever it runs.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: dtolnay/rust-cache@1
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Tests, against the golden files the Python package wrote
+        run: cargo test --release
+
+      - name: The command line reads an archive
+        run: |
+          cargo run --release -- inspect tests/golden/small.waeq --verify
+          cargo run --release -- decode tests/golden/small.waeq w4.weight --dtype float32
+
+  python:
+    name: Python module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: dtolnay/rust-cache@1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU torch, numpy and pytest
+        run: pip install --index-url https://download.pytorch.org/whl/cpu torch numpy pytest
+
+      - name: Build the module
+        run: tools/build_python.sh
+
+      - name: The module against the golden files, through torch
+        run: python -m pytest py -v
+        env:
+          PYTHONPATH: target/python
