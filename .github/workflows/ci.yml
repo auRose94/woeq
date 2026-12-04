@@ -44,8 +44,11 @@ jobs:
       - name: Tests, against the golden files the Python package wrote
         run: cargo test --release
 
+      # The tests say what they checked on their error stream, and a test binary's failure
+      # has to fail the step through the pipe.
       - name: Which lookup paths ran here
-        run: cargo test --release --lib lookup -- --nocapture | grep -E "takes|picks what|has not"
+        shell: bash
+        run: cargo test --release --lib lookup -- --nocapture 2>&1 | grep -E "takes|picks what|has not|test result"
 
       - name: The command line reads an archive
         run: |
@@ -81,8 +84,8 @@ jobs:
       - name: The lookup tests on an emulated CPU with every instruction QEMU knows
         run: |
           binary=$(cargo test --release --lib --no-run 2>&1 | grep -oE 'target/release/deps/woeq-[a-f0-9]+' | head -1)
-          echo "under QEMU: $(qemu-x86_64-static -cpu max -version | head -1)"
-          qemu-x86_64-static -cpu max "$binary" lookup --nocapture --test-threads 1 | grep -E "takes|picks what|has not|test result"
+          echo "under QEMU: $(qemu-x86_64 -cpu max -version | head -1)"
+          qemu-x86_64 -cpu max "$binary" lookup --nocapture --test-threads 1 2>&1 | grep -E "takes|picks what|has not|test result"
 
   python:
     name: Python module

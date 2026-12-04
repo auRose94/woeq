@@ -557,11 +557,10 @@ mod neon {
     unsafe fn halves(first: *const u8) -> (uint8x16_t, uint8x16_t) {
         let (a, b) = unsafe { (vld1q_u8(first), vld1q_u8(first.add(16))) };
         // The low byte of an entry is at an even offset.
-        let (a_even, a_odd) = vuzpq_u8(a, a);
-        let (b_even, b_odd) = vuzpq_u8(b, b);
+        let (a_split, b_split) = (vuzpq_u8(a, a), vuzpq_u8(b, b));
         (
-            vcombine_u8(vget_low_u8(a_even), vget_low_u8(b_even)),
-            vcombine_u8(vget_low_u8(a_odd), vget_low_u8(b_odd)),
+            vcombine_u8(vget_low_u8(a_split.0), vget_low_u8(b_split.0)),
+            vcombine_u8(vget_low_u8(a_split.1), vget_low_u8(b_split.1)),
         )
     }
 
@@ -583,8 +582,8 @@ mod neon {
         let c3 = vreinterpretq_u8_u32(vshrq_n_u32(words, 18));
         // The four groups as pairs, the first two coordinates of a group and then its
         // last two; the pairs are then interleaved by words into the groups' order.
-        let first = vqtbl2q_u8(uint8x16x2_t(c0, c1), pairs);
-        let last = vqtbl2q_u8(uint8x16x2_t(c2, c3), pairs);
+        let first = vreinterpretq_u16_u8(vqtbl2q_u8(uint8x16x2_t(c0, c1), pairs));
+        let last = vreinterpretq_u16_u8(vqtbl2q_u8(uint8x16x2_t(c2, c3), pairs));
         let (even, odd) = (vzip1q_u16(first, last), vzip2q_u16(first, last));
         let (even, odd) = (vreinterpretq_u8_u16(even), vreinterpretq_u8_u16(odd));
         vcombine_u8(vget_low_u8(even), vget_low_u8(odd))
@@ -624,7 +623,7 @@ mod neon {
             vst1q_u8(target.cast(), vzip1q_u8(low, high));
             vst1q_u8(target.add(8).cast(), vzip2q_u8(low, high));
         }
-        target.add(16)
+        unsafe { target.add(16) }
     }
 
     /// Write into `out` the 16-bit elements that a page's coordinates pick from `table`.
