@@ -31,7 +31,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: hip_bench ARCHIVE check [SAMPLE] | dense [REPEATS] [LAYERS] | moe [REPEATS]"
+            "usage: hip_bench ARCHIVE check [SAMPLE] | profile [dense|moe] | dense [REPEATS] [LAYERS] | moe [REPEATS]"
         );
         std::process::exit(2);
     }
@@ -79,6 +79,12 @@ fn main() {
             if !report.is_clean() {
                 std::process::exit(1);
             }
+        }
+        "profile" => {
+            // Where a pass's time goes: the token's tensors shape by shape.
+            let kind = args.get(3).map_or("dense", String::as_str);
+            let rate = probe(&mut matmul, &set);
+            profile(&mut matmul, &set, kind, rate);
         }
         "dense" | "moe" => {
             let (repeats, limit) = match args.get(4).and_then(|n| n.parse::<u32>().ok()) {
@@ -280,6 +286,55 @@ fn pass(
         total += seconds;
     }
     Ok(total)
+}
+
+/// Times the token's tensors shape by shape, a shape's tensors in planned launches, and
+/// prints the shapes that take the most of the pass.
+fn profile(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64) {
+    let mut shapes: BTreeMap<(u64, u64), Vec<u32>> = BTreeMap::new();
+    for index in token_indices(set, kind, u32::MAX) {
+        let t = &set.tensors[index as usize];
+        shapes.entry((t.rows(), t.cols())).or_default().push(index);
+    }
+    let mut lines = Vec::new();
+    let mut total = 0.0;
+    for ((rows, cols), group) in &shapes {
+        let t = &set.tensors[group[0] as usize];
+        // A warm-up, then the median of five passes over the shape.
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            times.push(pass(matmul, set, group, rate, OutDtype::BFloat16).expect("the pass"));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        let seconds = times[times.len() / 2];
+        total += seconds;
+        let elements: u64 = group.iter().map(|&i| set.tensors[i as usize].numel()).sum();
+        lines.push((seconds, elements, rows, cols, group.len(), t.published()));
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!(
+        "{kind}, by shape: {} shapes, {:.2} ms in all",
+        lines.len(),
+        total * 1e3
+    );
+    println!("      ms   share  G elem/s  kernel    G elements  tensors  pages a row  shape");
+    for (seconds, elements, rows, cols, count, published) in lines.iter().take(22) {
+        println!(
+            "{:8.3} {:6.1}% {:9.1}  {:<7} {:12.3} {:8} {:12}  [{rows}, {cols}]",
+            seconds * 1e3,
+            seconds / total * 100.0,
+            (*elements as f64) / seconds / 1e9,
+            if *published { "fast" } else { "generic" },
+            *elements as f64 / 1e9,
+            count,
+            cols.div_ceil(512),
+        );
+    }
+    let more = lines.len().saturating_sub(22);
+    if more > 0 {
+        let rest: f64 = lines[22..].iter().map(|line| line.0).sum();
+        println!("  ... {more} more shapes, {:.3} ms", rest * 1e3);
+    }
 }
 
 /// Times `repeats` passes of the token's tensors, all in the fewest launches and then one
