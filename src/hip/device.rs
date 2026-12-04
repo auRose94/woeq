@@ -187,6 +187,25 @@ impl DeviceMemory {
         )?;
         Ok(values)
     }
+
+    /// `values` copied to `offset`, a float offset.
+    pub(crate) fn upload_f32s(&self, offset: usize, values: &[f32]) -> Result<()> {
+        let at = unsafe {
+            self.pointer
+                .cast::<u8>()
+                .add(offset * std::mem::size_of::<f32>())
+        };
+        ffi::check(
+            unsafe {
+                ffi::wq_upload(
+                    at.cast(),
+                    values.as_ptr().cast(),
+                    std::mem::size_of_val(values),
+                )
+            },
+            "uploading to the device",
+        )
+    }
 }
 
 impl Drop for DeviceMemory {

@@ -15,7 +15,10 @@
 // For several inputs at once, a prompt's tokens, two more kernels give every input the same
 // bits as the product of that input alone, and share the work between the inputs: a page's
 // table serves them all, and a thread decodes its eight coordinates once for every input.
-// All buffers are device pointers; on an APU they are usually mapped host memory.
+// All buffers are device pointers; on an APU they are usually mapped host memory. The inputs
+// of a batch are the exception, in the device's own memory: the kernels read them again for
+// every tile of columns, and read where the host's memory was mapped for the device they made
+// a prompt's read three times as long.
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -33,7 +36,7 @@ constexpr int PER_THREAD = 8;
 constexpr int GROUP = 8;                      // threads that build one page's table, one a knot
 constexpr int CHUNK_PAGES = THREADS / GROUP;  // the pages whose tables a block builds at once
 constexpr int TILE_RUNS = 8;                  // the runs a block of the tiled kernel takes
-constexpr int COLUMNS = 8;                    // the inputs a thread of the kernels for a batch keeps sums for
+constexpr int COLUMNS = 4;                    // the inputs a thread of the kernels for a batch keeps sums for
 constexpr int ROWS = TILE_RUNS;               // the runs a thread takes in the batch's kernel for runs of rows
 constexpr int BATCH_THREADS = THREADS * TILE_RUNS / ROWS;
 
@@ -382,13 +385,14 @@ __device__ __forceinline__ void multiply_page_batch(const Job& job, const float*
 }
 
 // y = W x for `columns` inputs of each tensor at once, whatever its pages: the generic kernel's
-// row, walked once more for every tile of COLUMNS inputs. `x` holds the inputs end to end and
-// `y` the outputs, an input's `stride` values apart. Every input's sum is the generic kernel's
-// thread by thread and wave by wave, so an input's product is the same bits as alone.
+// row, walked once for every tile of COLUMNS inputs the block takes. `x` holds the inputs end
+// to end and `y` the outputs, an input's `stride` values apart. Every input's sum is the
+// generic kernel's thread by thread and wave by wave, so an input's product is the same bits
+// as alone.
 template <int COLUMNS>
 __global__ void __launch_bounds__(THREADS) wq_rows_batch(const Job* __restrict__ jobs,
                                                          const long long* __restrict__ prefix, int njobs,
-                                                         int columns, long long stride) {
+                                                         int columns, int tile_block, long long stride) {
     long long index = (long long)blockIdx.x;
     int lo = 0;
     int hi = njobs - 1;
@@ -418,7 +422,14 @@ __global__ void __launch_bounds__(THREADS) wq_rows_batch(const Job* __restrict__
     LevelBasis level = read_curve(curve, tid, gaps, w1, w2);
     __syncthreads();
 
-    for (int m0 = 0; m0 < columns; m0 += COLUMNS) {
+    // The tiles of COLUMNS inputs this block takes: those from the one its grid index names,
+    // `tile_block` of them, to the last of the batch's. The last tile has fewer inputs in a
+    // batch that is not a whole number of them.
+    int tiles = (columns + COLUMNS - 1) / COLUMNS;
+    int first_tile = blockIdx.y * tile_block;
+    int last_tile = min(tiles, first_tile + tile_block);
+    for (int tile = first_tile; tile < last_tile; ++tile) {
+        int m0 = tile * COLUMNS;
         int count = min(COLUMNS, columns - m0);
 #pragma unroll
         for (int c = 0; c < COLUMNS; ++c) acc[c] = 0.0f;
@@ -997,20 +1008,23 @@ static int launch_tiles(const Job* jobs, const long long* prefix, int njobs, dim
 // row, when the rows are whole pages, or two that fill whole pages, a row of an odd number of
 // pages and a half and the one after it. A block takes its TILE_RUNS runs and walks their
 // pages together, and the sixty-four threads build the tables as in that kernel. The products
-// differ: a thread keeps a sum for every run and every one of COLUMNS inputs, sixty-four, and
-// they are the sums of the row each run is on. It reads each input's eight columns of a page
-// once, before the tables, so that they are in flight while the tables are built, and decodes
-// a run's eight coordinates once for every input, a run at a time. A thread adds an input's
-// products in that kernel's order over its elements, and an input's sums are reduced wave by
-// wave as there, so an input's product is the same bits as alone. On the page two rows of a
-// run share, the first row's sums go out and the same sixty-four then serve the second row,
-// which begins there in the second half's slots, taken by the first half of the block as in
-// that kernel. With more than COLUMNS inputs the block walks the pages once more a tile of
-// them. `x` holds the inputs end to end and `y` the outputs, an input's `stride` values apart.
+// differ: a thread keeps a sum for every run and every one of COLUMNS inputs, and they are the
+// sums of the row each run is on. It reads each input's eight columns of a page once, before
+// the tables, so that they are in flight while the tables are built, and decodes a run's eight
+// coordinates once for every input, a run at a time. A thread adds an input's products in that
+// kernel's order over its elements, and an input's sums are reduced wave by wave as there, so
+// an input's product is the same bits as alone. On the page two rows of a run share, the first
+// row's sums go out and the same sixty-four then serve the second row, which begins there in
+// the second half's slots, taken by the first half of the block as in that kernel.
+//
+// A block takes whole tiles of COLUMNS inputs, by the grid's second index, and the tables are
+// built again for every tile. `x` holds the inputs end to end and `y` the outputs, an input's
+// `stride` values apart.
 template <int BITS, int STEP>
 __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __restrict__ jobs,
                                                                 const long long* __restrict__ prefix,
-                                                                int njobs, int columns, long long stride) {
+                                                                int njobs, int columns, int tile_block,
+                                                                long long stride) {
     constexpr int LEVELS = 1 << BITS;
     constexpr int SHARE = LEVELS / GROUP;  // the levels a thread builds of a page
     constexpr int WORDS = BITS > 4 ? 2 : 1;  // the words a thread's eight coordinates take
@@ -1125,9 +1139,12 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
             if (r < runs) {
                 unsigned int cl = low[r];
                 unsigned int ch = high[r];
-                if (second_row) {
-                    cl = exchanged[0][r][tid + THREADS / 2];
-                    if constexpr (BITS > 4) ch = exchanged[1][r][tid + THREADS / 2];
+                if constexpr (STEP == 2) {
+                    // The second row's start lies in the second half's slots.
+                    if (second_row) {
+                        cl = exchanged[0][r][tid + THREADS / 2];
+                        if constexpr (BITS > 4) ch = exchanged[1][r][tid + THREADS / 2];
+                    }
                 }
                 float t[PER_THREAD];
 #pragma unroll
@@ -1221,7 +1238,12 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
     float v[COLUMNS][PER_THREAD];
     unsigned int low[2][TILE_RUNS];
     unsigned int high[2][TILE_RUNS];
-    for (int m0 = 0; m0 < columns; m0 += COLUMNS) {
+    // The tiles of COLUMNS inputs this block takes, as the generic kernel's block takes them.
+    int tiles = (columns + COLUMNS - 1) / COLUMNS;
+    int first_tile = blockIdx.y * tile_block;
+    int last_tile = min(tiles, first_tile + tile_block);
+    for (int tile = first_tile; tile < last_tile; ++tile) {
+        int m0 = tile * COLUMNS;
         int count = min(COLUMNS, columns - m0);
 #pragma unroll
         for (int r = 0; r < TILE_RUNS; ++r)
@@ -1248,13 +1270,15 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
 // such kernel.
 template <int BITS>
 static int launch_tiles_batch(const Job* jobs, const long long* prefix, int njobs, dim3 grid,
-                              int columns, long long stride) {
+                              int columns, int tile_block, long long stride) {
     switch (jobs[0].row_step) {
         case 1:
-            wq_tiles_batch<BITS, 1><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+            wq_tiles_batch<BITS, 1><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, tile_block,
+                                                                         stride);
             return 0;
         case 2:
-            wq_tiles_batch<BITS, 2><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+            wq_tiles_batch<BITS, 2><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, tile_block,
+                                                                         stride);
             return 0;
         default:
             return (int)hipErrorInvalidValue;
@@ -1318,6 +1342,18 @@ int wq_download(void* host, const void* dev, size_t bytes) {
     return (int)hipMemcpy(host, dev, bytes, hipMemcpyDeviceToHost);
 }
 
+// Host memory copied into the device's own, the other way from wq_download.
+int wq_upload(void* dev, const void* host, size_t bytes) {
+    return (int)hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice);
+}
+
+// The compute units wq_init counted, as HIP counts them; 0 before it.
+int wq_compute_units() {
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) != hipSuccess) return 0;
+    return prop.multiProcessorCount;
+}
+
 // The product and the dense decode, as the jobs at `jobs` say. Mode 0 is the generic
 // product, one block a row over `blocks` rows; mode 1 the dense decode of the jobs' pages,
 // one block a page over `blocks` pages; mode 2 the product for the published pages, one
@@ -1363,30 +1399,40 @@ int wq_run(const Job* jobs, const long long* prefix, int njobs, long long blocks
 // The product for `columns` inputs of each tensor at once, as the jobs at `jobs` say. Mode 4
 // is the generic kernel for a batch, one block a row over `blocks` rows; mode 5 the kernel for
 // runs of rows on pages of 3 to 6 bits, one block a run of TILE_RUNS runs over `blocks` runs
-// of TILE_RUNS. Each job's inputs end to end at `x` and its outputs at `y`, an input's
-// `stride` values apart; `prefix` holds the block count before each job. The host sees that
-// every job of the second is of one width of page and of one length of run.
+// of TILE_RUNS. Each block takes whole tiles of COLUMNS of the `columns` inputs, by
+// `tile_block`: the grid's first index is the block's row or run, its second the first of its
+// tiles. Each job's inputs
+// end to end at `x` and its outputs at `y`, an input's `stride` values apart; `prefix` holds
+// the block count before each job. The host sees that every job of the second is of one width
+// of page and of one length of run.
+//
+// `tile_block` is how many tiles of COLUMNS inputs a block takes, the first of them by the
+// grid's second index: the host chooses it, for the launch to have blocks enough, and says
+// why where it does.
 int wq_run_batch(const Job* jobs, const long long* prefix, int njobs, long long blocks, int mode,
-                 int columns, long long stride) {
-    if (blocks <= 0) return 0;
-    dim3 grid((unsigned int)blocks);
+                 int columns, int tile_block, long long stride) {
+    if (blocks <= 0 || columns <= 0) return 0;
+    const long long tiles = (columns + COLUMNS - 1) / COLUMNS;
+    tile_block = (int)max(1LL, min(tiles, (long long)tile_block));
+    dim3 grid((unsigned int)blocks, (unsigned int)((tiles + tile_block - 1) / tile_block));
     if (mode == 4) {
-        wq_rows_batch<COLUMNS><<<grid, dim3(THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+        wq_rows_batch<COLUMNS><<<grid, dim3(THREADS), 0, 0>>>(jobs, prefix, njobs, columns, tile_block,
+                                                              stride);
     } else if (mode == 5) {
         // Every job of the launch is of one width, which the host makes sure of.
         int code;
         switch (jobs[0].bits) {
             case 3:
-                code = launch_tiles_batch<3>(jobs, prefix, njobs, grid, columns, stride);
+                code = launch_tiles_batch<3>(jobs, prefix, njobs, grid, columns, tile_block, stride);
                 break;
             case 4:
-                code = launch_tiles_batch<4>(jobs, prefix, njobs, grid, columns, stride);
+                code = launch_tiles_batch<4>(jobs, prefix, njobs, grid, columns, tile_block, stride);
                 break;
             case 5:
-                code = launch_tiles_batch<5>(jobs, prefix, njobs, grid, columns, stride);
+                code = launch_tiles_batch<5>(jobs, prefix, njobs, grid, columns, tile_block, stride);
                 break;
             case 6:
-                code = launch_tiles_batch<6>(jobs, prefix, njobs, grid, columns, stride);
+                code = launch_tiles_batch<6>(jobs, prefix, njobs, grid, columns, tile_block, stride);
                 break;
             default:
                 return (int)hipErrorInvalidValue;

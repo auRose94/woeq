@@ -73,6 +73,7 @@ unsafe extern "C" {
     pub(crate) fn wq_alloc_device(bytes: usize, dev: *mut *mut c_void) -> i32;
     pub(crate) fn wq_free_device(memory: *mut c_void) -> i32;
     pub(crate) fn wq_download(host: *mut c_void, dev: *const c_void, bytes: usize) -> i32;
+    pub(crate) fn wq_upload(dev: *mut c_void, host: *const c_void, bytes: usize) -> i32;
     pub(crate) fn wq_run(
         jobs: *const Job,
         prefix: *const i64,
@@ -81,7 +82,7 @@ unsafe extern "C" {
         mode: i32,
     ) -> i32;
     /// The product for `columns` inputs of every job at once, mode 4 or 5; each job's outputs
-    /// lie an input's `stride` values apart.
+    /// lie an input's `stride` values apart. A block takes `tile_block` tiles of the inputs.
     pub(crate) fn wq_run_batch(
         jobs: *const Job,
         prefix: *const i64,
@@ -89,9 +90,11 @@ unsafe extern "C" {
         blocks: i64,
         mode: i32,
         columns: i32,
+        tile_block: i32,
         stride: i64,
     ) -> i32;
     pub(crate) fn wq_table(jobs: *const Job, page: i64, out: *mut f32) -> i32;
+    pub(crate) fn wq_compute_units() -> i32;
     pub(crate) fn wq_sync() -> i32;
     pub(crate) fn wq_stream_sync() -> i32;
     pub(crate) fn wq_mark(flag: *mut u32, value: u32) -> i32;

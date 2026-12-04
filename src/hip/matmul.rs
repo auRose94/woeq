@@ -13,7 +13,27 @@ use crate::spline::PageCurve;
 
 use super::device::{DeviceMemory, MappedArchive, Shared};
 use super::ffi::{self, Curve, Job, PAGES, PUBLISHED, ROWS, ROWS_BATCH, TILES, TILES_BATCH};
-use super::{MAX_KNOTS, MAX_LEVELS, TILE_RUNS};
+use super::{COLUMNS, MAX_KNOTS, MAX_LEVELS, TILE_RUNS};
+
+/// The blocks a compute unit a launch for a batch is aimed at until [Matmul::set_batch_aim]
+/// says otherwise.
+const DEFAULT_BATCH_AIM: usize = 24;
+
+/// The tiles of [COLUMNS] inputs a block of the kernels for a batch takes, so that a launch
+/// has blocks enough: whole tiles, spread over blocks enough to be `aimed` of them, and never
+/// more tiles a block than the `tiles` of the batch.
+///
+/// One block walking a batch's tiles one after another left a wide tensor's launch short of
+/// blocks: a prompt's 128 inputs were 32 tiles inside each of the 96 blocks of a [1536, 8960]
+/// tensor, 192 waves on a device whose 80 SIMDs run four of that kernel each, and a block a
+/// tile made that product a third faster. A narrow tensor's tile is three pages of work, and
+/// there a block a tile made the rest two fifths slower. So a launch is aimed at blocks
+/// enough to fill the device three times over, eight blocks a compute unit as HIP counts them
+/// being what four waves a SIMD hold.
+pub(crate) fn tiles_a_block(blocks: u64, tiles: u64, aimed: usize) -> u64 {
+    let aimed = aimed.max(1) as u64;
+    tiles.min((blocks * tiles).div_ceil(aimed)).max(1)
+}
 
 /// One tensor's place in the buffers.
 struct Placed {
@@ -112,12 +132,16 @@ pub struct Matmul<'a> {
     /// In host memory too, where the kernels write it: the host reads an output where it
     /// lies, with no copy.
     outputs: Shared,
-    /// The inputs of the last batch, each tensor's at its unit times the batch, and the
-    /// outputs of its last launch, of `batch_inputs_floats` and `batch_outputs_floats`.
-    batch_inputs: Shared,
+    /// The inputs of the last batch, each tensor's at its unit times the batch, in the
+    /// device's own memory; and the outputs of its last launch, in host memory, where the
+    /// host reads them where they lie. Of `batch_inputs_floats` and `batch_outputs_floats`.
+    batch_inputs: DeviceMemory,
     batch_outputs: Shared,
     batch_inputs_floats: usize,
     batch_outputs_floats: usize,
+    /// The blocks a launch for a batch is aimed at, which decides how many tiles a block of
+    /// it takes; [Matmul::set_batch_aim] sets it.
+    batch_aim: usize,
     /// The inputs a batch holds, 0 before any, and the batch each tensor's inputs were set
     /// for, 0 when none that hold.
     batch: usize,
@@ -279,10 +303,11 @@ impl<'a> Matmul<'a> {
                 output as usize * size_of::<f32>() + 64,
                 "allocating the outputs",
             )?,
-            batch_inputs: Shared::new(64, "allocating the inputs of a batch")?,
+            batch_inputs: DeviceMemory::new(64, "allocating the inputs of a batch")?,
             batch_outputs: Shared::new(64, "allocating the outputs of a batch")?,
             batch_inputs_floats: 0,
             batch_outputs_floats: 0,
+            batch_aim: DEFAULT_BATCH_AIM * unsafe { ffi::wq_compute_units() }.max(1) as usize,
             batch: 0,
             set_for: vec![0; tensors],
             batch_stride: 0,
@@ -347,13 +372,26 @@ impl<'a> Matmul<'a> {
         self.batch
     }
 
+    /// Sets the blocks a launch for a batch is aimed at: 24 a compute unit until set. A
+    /// block of the kernels for a batch takes whole tiles of [COLUMNS] inputs, and a launch
+    /// spreads its tiles over blocks enough to be this many, and no further.
+    pub fn set_batch_aim(&mut self, blocks: usize) {
+        self.batch_aim = blocks;
+    }
+
     /// Writes the inputs of tensor `index` for a batch: whole inputs end to end, each one
     /// value for each of the tensor's columns, and their count is the batch.
     ///
+    /// They are copied into the device's own memory. The kernels read a page's slice of them
+    /// over again for every tile of columns, and read in host memory mapped for the device
+    /// they made a launch four to seven times as long as its arithmetic: the 1.5B's 112-token
+    /// prompt took 0.98 s against 0.30 s with them in the device's memory, 15 ms of which
+    /// are these copies.
+    ///
     /// Every tensor's inputs of a batch lie in one buffer: those set for another batch are
     /// left behind, and [Matmul::launch_batch] refuses a tensor whose inputs do not hold.
-    /// Waits first for launches made and not waited for. Panics when there is no such tensor
-    /// or the values do not number whole inputs.
+    /// Waits first for launches made and not waited for. Panics when there is no such tensor,
+    /// the values do not number whole inputs, or the device cannot take them.
     pub fn set_inputs(&mut self, index: usize, values: &[f32]) {
         let (cols, unit) = (
             self.placed[index].cols as usize,
@@ -377,7 +415,7 @@ impl<'a> Matmul<'a> {
         }
         let floats = self.units() * batch;
         if self.batch_inputs_floats < floats {
-            self.batch_inputs = Shared::new(
+            self.batch_inputs = DeviceMemory::new(
                 floats * size_of::<f32>() + 64,
                 "allocating the inputs of a batch",
             )
@@ -386,8 +424,8 @@ impl<'a> Matmul<'a> {
         }
         let at = unit * batch;
         self.batch_inputs
-            .f32s_at(at, values.len())
-            .copy_from_slice(values);
+            .upload_f32s(at, values)
+            .expect("uploading the inputs of a batch");
         self.set_for[index] = batch;
     }
 
@@ -548,6 +586,8 @@ impl<'a> Matmul<'a> {
         } else {
             (&self.row_prefix, counts.rows, ROWS_BATCH)
         };
+        let tiles = (batch as u64).div_ceil(COLUMNS as u64);
+        let tile_block = tiles_a_block(blocks as u64, tiles, self.batch_aim) as i32;
         let (jobs, prefix) = unsafe {
             (
                 self.jobs.dev.cast::<Job>().add(slot * self.slot_jobs),
@@ -563,6 +603,7 @@ impl<'a> Matmul<'a> {
                     blocks,
                     mode,
                     batch as i32,
+                    tile_block,
                     self.batch_stride as i64,
                 )
             },
@@ -581,7 +622,7 @@ impl<'a> Matmul<'a> {
         batch: usize,
     ) -> Counts {
         let jobs = unsafe { self.jobs.host.cast::<Job>().add(slot * self.slot_jobs) };
-        let (inputs, outputs) = (self.batch_inputs.dev, self.batch_outputs.dev);
+        let (inputs, outputs) = (self.batch_inputs.pointer, self.batch_outputs.dev);
         for (i, &(index, place)) in launch.iter().enumerate() {
             let mut job = self.job(index, round_mode, null_mut());
             let unit = self.placed[index as usize].unit as usize;
@@ -1077,5 +1118,24 @@ impl<'a> Matmul<'a> {
         row_prefix[indices.len()] = rows;
         tile_prefix[indices.len()] = tiles;
         Counts { pages, rows, tiles }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiles_a_block;
+
+    #[test]
+    fn a_launch_spreads_its_tiles_over_blocks_enough_and_no_further() {
+        // Aimed at 480 blocks, a twentieth of what this kernel holds on the device.
+        // A wide tensor: its 96 blocks take six tiles each, in ten groups.
+        assert_eq!(tiles_a_block(96, 28, 480), 6);
+        // A narrow one has blocks enough: each takes every tile.
+        assert_eq!(tiles_a_block(1120, 28, 480), 28);
+        // One tile to give: one a block.
+        assert_eq!(tiles_a_block(1000, 1, 480), 1);
+        // Aimed at a block, or at none: every block takes every tile.
+        assert_eq!(tiles_a_block(2, 28, 1), 28);
+        assert_eq!(tiles_a_block(480, 28, 0), 28);
     }
 }

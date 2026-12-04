@@ -271,7 +271,11 @@ the same elements; the check on the golden archive runs them too, and a test lay
 1, 7, 8, 9 and 17 inputs against each input's own product. A page's table serves every input
 and a thread decodes its weights once for all of them, so the weights are read once whatever
 the count: on the 1.5B at 6 bits a pass over the text model's weights costs 7 ms for one
-input and 260 ms for 128 together, 2 ms an input, 0.65 trillion multiplies a second.
+input and 149 ms for 128 together, 1.2 ms an input, 1.13 trillion multiplies a second. A
+thread keeps sums for four inputs, a tile, and a block takes whole tiles, as many as leave a
+launch with blocks enough to fill the device: a wide tensor has few rows for a block. The
+inputs of a batch sit in the device's own memory, copied there by `set_inputs`; read where
+the host's memory is mapped for the device, they made a prompt's read three times as long.
 
 | A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
 |---|---:|---:|---:|---:|
@@ -350,11 +354,12 @@ each filling with blocks and draining, 2.3 ms the writes of the layers' inputs, 
 the CPU's attention and gates at 112 tokens of context. The attention runs on one thread
 and grows with the context.
 
-The prompt read several at a time takes 0.68 s for 112 tokens, 164 a second, where a token
-at a time takes 1.52 s: of it 0.6 s is the products and 0.1 s the CPU's attention, gates and
-norms. The logits are the token at a time's own bits, all 112 positions of them, a chunk of
-8 or of 112 alike: an input's product in a batch is that input's own, and the rest is the
-same arithmetic on it.
+The prompt read several at a time takes 0.29 s for 112 tokens, 390 a second, where a token
+at a time takes 1.52 s: of it 0.17 s is the products, 28 ms of them the logits of all 112
+positions, 0.11 s the CPU's attention, gates and norms, and 15 ms the copies of the inputs
+into the device's memory. The logits are the token at a time's own bits, all 112 positions of
+them, a chunk of 8 or of 112 alike: an input's product in a batch is that input's own, and the
+rest is the same arithmetic on it.
 
 ## Layout
 

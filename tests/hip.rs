@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use woeq::container::Archive;
 use woeq::dtype::OutDtype;
-use woeq::hip::{CHECK_LIMIT, Check, Device, MAX_LEVELS, Matmul, check, pattern};
+use woeq::hip::{CHECK_LIMIT, COLUMNS, Check, Device, MAX_LEVELS, Matmul, check, pattern};
 use woeq::pages::{PageSet, PageTensor, page_tensors};
 use woeq::runner::{Qwen2, ordered};
 
@@ -342,8 +342,19 @@ fn batch_inputs(matmul: &Matmul, indices: &[u32], batch: usize) -> Vec<Vec<Vec<f
 #[test]
 fn a_batch_gives_every_input_the_bits_of_its_product_alone() {
     on_golden(|matmul, indices| {
-        // A tile of the kernels for a batch is eight inputs: whole tiles, a short one, both.
-        for batch in [1usize, 7, 8, 9, 17] {
+        // A tile of the kernels for a batch is COLUMNS inputs: whole tiles, a short one, both.
+        // A block takes one tile or, aimed at a block, all of a batch's.
+        for (aim, batch) in [
+            (0usize, 1usize),
+            (0, 7),
+            (0, COLUMNS),
+            (0, COLUMNS + 1),
+            (1, 9),
+            (1, 17),
+        ] {
+            if aim > 0 {
+                matmul.set_batch_aim(aim);
+            }
             for dtype in [OutDtype::Float32, OutDtype::BFloat16] {
                 let inputs = batch_inputs(matmul, indices, batch);
                 // Alone: an input at a time, every tensor of the set in its launches.
@@ -384,7 +395,9 @@ fn a_batch_gives_every_input_the_bits_of_its_product_alone() {
                             .filter(|(t, _)| want[*t] != got[*t])
                             .map(|(_, &i)| matmul.tensors()[i as usize].name.as_str())
                             .collect();
-                        panic!("a batch of {batch} as {dtype:?}, input {c}, differs on {differ:?}");
+                        panic!(
+                            "a batch of {batch} as {dtype:?}, aimed at {aim} block, input {c}, differs on {differ:?}"
+                        );
                     }
                 }
             }

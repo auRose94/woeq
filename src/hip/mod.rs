@@ -37,7 +37,8 @@
 //! 20 µs a layer over waiting after each.
 //!
 //! Several inputs at once, a batch, go through kernels of their own: [Matmul::set_inputs]
-//! writes every tensor's inputs for it and [Matmul::multiply_batch] gives every input the
+//! copies every tensor's inputs for it into the device's own memory, where the kernels read
+//! them again for every tile of columns, and [Matmul::multiply_batch] gives every input the
 //! same bits as that input's product alone. A page's table and a thread's decoded weights
 //! serve them all, so the weights are read once whatever the count.
 //!
@@ -54,6 +55,9 @@ pub const MAX_KNOTS: usize = 16;
 pub const MAX_LEVELS: usize = 64;
 /// The runs a block of the kernel for runs of rows takes at a time.
 pub use crate::pages::TILE_RUNS;
+/// The inputs a thread of the kernels for a batch keeps sums for, a tile. `kernels.hip` has
+/// the same number.
+pub const COLUMNS: usize = 4;
 
 mod check;
 mod device;
