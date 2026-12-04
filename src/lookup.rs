@@ -662,7 +662,10 @@ mod neon {
             for _ in 0..blocks {
                 let bytes = unsafe { vld1q_u8(source) };
                 let nibble = vdupq_n_u8(0x0f);
-                for indices in [vandq_u8(bytes, nibble), vshrq_n_u8(bytes, 4)] {
+                // The low nibble of a byte is an even coordinate and its high nibble the
+                // odd one after it: the two are zipped back into the stream's order.
+                let (low, high) = (vandq_u8(bytes, nibble), vshrq_n_u8(bytes, 4));
+                for indices in [vzip1q_u8(low, high), vzip2q_u8(low, high)] {
                     target = unsafe { lookup16(&tables, indices, target) };
                 }
                 source = unsafe { source.add(16) };

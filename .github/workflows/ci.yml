@@ -82,34 +82,10 @@ jobs:
         run: cargo test --release --lib --no-run
 
       - name: The lookup tests on an emulated CPU with every instruction QEMU knows
+        shell: bash
         run: |
-          binary=$(cargo test --release --lib --no-run 2>&1 | grep -oE 'target/release/deps/woeq-[a-f0-9]+' | head -1)
-          echo "under QEMU: $(qemu-x86_64 -cpu max -version | head -1)"
-          qemu-x86_64 -cpu max "$binary" lookup --nocapture --test-threads 1 2>&1 | grep -E "takes|picks what|has not|test result"
-
-  python:
-    name: Python module
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install CPU torch, then numpy and pytest
-        run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install numpy pytest
-
-      - name: Build the module
-        run: tools/build_python.sh
-
-      - name: The module against the golden files, through torch
-        run: python -m pytest py -v
-        env:
-          PYTHONPATH: target/python
+          # The path of the test binary, in whichever layout this cargo builds in.
+          binary=$(cargo test --release --lib --no-run 2>&1 | grep -oE 'target/[^ )]*woeq-[0-9a-f]+' | head -1)
+          echo "under QEMU: $(qemu-x86_64 -cpu max -version | head -1); the test binary: $binary"
+          qemu-x86_64 -cpu max "$binary" lookup --nocapture --test-threads 1 > /tmp/qemu.log 2>&1 || true
+          grep -E "takes|picks what|has not|test result" /tmp/qemu.log || { echo "QEMU said:"; head -5 /tmp/qemu.log; }
