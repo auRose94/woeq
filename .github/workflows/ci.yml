@@ -18,6 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The lookup's vector path is chosen at run time from the CPU's instructions; the
+      # tests take it where the runner has them and say so where it has not.
+      - name: The AVX-512 the runner has for the lookup's vector path
+        run: |
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+          echo "avx-512: $(grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -xE 'avx512f|avx512bw|avx512vbmi|avx512vbmi2' | tr '\n' ' ')"
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

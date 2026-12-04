@@ -14,9 +14,10 @@ the same bytes the Python loader would hand to torch
 ```
 
 Loading all of Flint-1.1 4-bit (36,734 tensors, 39.8 billion elements, 74 GiB of bfloat16)
-into one torch tensor takes **4.0 s on 16 threads in one process**. The Python loader's
-stage that decodes the same archive's experts into stacked parameters takes 38.9 s with
-16 forked processes, a shared-memory copy and a clone.
+takes **10.2 s on one thread and 0.56 s on 16** when each tensor is dropped after it is
+decoded. The Python package uses WoEQ when it is installed: that model, a 40B one, then
+loads from its archive in **4.1 s on 16 threads, against 38.9 s** with the Python
+decoder's 16 forked processes, and every parameter is the same bits.
 
 ## Status
 
@@ -46,9 +47,10 @@ bfloat16 and float16, numpy's bit layout. It is checked two ways:
   whole bytes, both page codecs, identity, fitted, mixed-precision and arc-length
   trajectories). All 56 tensors hash the same in both languages in all four dtypes, on
   any number of threads. CI runs this on x86-64 and arm64.
-- **The published archives**: for each of Flint-1.1 4-bit and Qwen3.8-27B 4-bit, a
-  sample of 582 and 306 tensors (844 in all, 8.9 billion elements, every kind of
-  entry) was decoded by both decoders and hashed: zero mismatches.
+- **The published archives**: samples of Flint-1.1 4-bit (582 tensors), Flint-1.1 6-bit
+  (376) and Qwen3.8-27B 4-bit (306), 1,264 tensors and 9.4 billion elements in all, every
+  kind of entry, decoded by both decoders and hashed: zero mismatches. The 4-bit samples
+  were hashed twice over by the Python decoder, in separate runs.
 
 One thing is deliberately not bit-exact: a spline trajectory evaluated **between** its
 knots. Python takes those weights from a float32 LAPACK solve, whose rounding depends
@@ -63,19 +65,29 @@ per-core comparison (a Ryzen AI Max+ 395, 32 cores):
 
 | Sample | Elements | Python, 1 thread | WoEQ, 1 thread | WoEQ, 16 threads |
 |---|---:|---:|---:|---:|
-| Flint-1.1 4-bit, 582 tensors | 0.71 G | 3.7 s | 0.48 s (7.7x) | 0.045 s |
-| Qwen3.8-27B 4-bit, 306 tensors | 8.19 G | 33.1 s | 5.6 s (5.9x) | 1.00 s |
-| Flint-1.1 4-bit, all 36,734 tensors | 39.79 G | | 25.8 s | 2.7 s |
+| Flint-1.1 4-bit, 582 tensors | 0.71 G | 3.7 s | 0.13 s (28x) | 0.031 s |
+| Flint-1.1 6-bit, 376 tensors | 0.47 G | 7.0 s | 0.13 s (53x) | 0.026 s |
+| Qwen3.8-27B 4-bit, 306 tensors | 8.19 G | 33.1 s | 1.5 s (22x) | 0.35 s |
+| Flint-1.1 4-bit, all 36,734 tensors | 39.79 G | | 10.2 s | 0.56 s |
+| Flint-1.1 6-bit, all 36,734 tensors | 39.79 G | | 13.8 s | 0.88 s |
 
-Through the Python module, the same whole Flint archive decoded into one 74 GiB torch
-tensor it keeps: 4.0 s on 16 threads (0.07 s to parse the 30 MB manifest, 4.0 s to
-decode), against 38.9 s for the Python loader's stage with 16 forked processes.
+Into memory that is written for the first time, the Qwen sample goes through the module
+into the one 15.3 GiB torch tensor it keeps in 0.39 s on 16 threads (25 G elements/s),
+and `waeq`'s loader fills Flint's 94 stacked expert parameters, 37.85 billion values, in
+2.3 s: about 46 GB/s of bfloat16 written, where the machine's memory bandwidth, not the
+decoder, sets the pace.
 
-That is 0.68 ns per element on one core: 2.7 GiB/s of bfloat16 written from 4-bit
-coordinates. Sixteen threads reach 8 to 15 G elements/s, where the machine's memory
-bandwidth starts to matter more than the decoder. The page decode evaluates each
-page's curve into a table of levels and gathers from it, so the curve's values are
-rounded once per level and the gather writes the output dtype directly.
+That is 5.4 G elements a second on one core: 0.19 ns each, 10.7 GiB/s of bfloat16
+written from 4-bit coordinates. The page decode evaluates each page's curve into a table
+of levels and gathers from it, so the curve's values are rounded once per level and the
+gather writes the output dtype directly. For 4- and 6-bit coordinates into bfloat16 or
+float16, which is how the published archives are read, the gather takes 64 at a time
+with AVX-512 where the CPU has the instructions: `vpmultishiftqb` cuts the coordinates
+out of the packed bytes and `vpermw` picks them from the table. It picks the entries the
+one-at-a-time loop picks, so the bits do not depend on the CPU; the other widths and the
+wider dtypes still gather one at a time. What is left of a page's time on one core is
+its curve: twenty-seven float32 divisions for the slopes of an 8-knot page, then seven
+operations a level.
 
 Reproduce it against a local archive with `tools/archive_hashes.py` and
 `woeq bench --names --hashes` (see the docstring of the tool).
@@ -83,7 +95,7 @@ Reproduce it against a local archive with `tools/archive_hashes.py` and
 ## Use
 
 ```bash
-cargo build --release
+cargo build --release          # Rust 1.89 or later
 target/release/woeq inspect model.waeq --verify
 target/release/woeq names model.waeq --filter experts --limit 5
 target/release/woeq decode model.waeq lm_head.weight --out lm_head.bf16 --workers 16
@@ -114,6 +126,9 @@ archive.decode_into("model.layers.3.self_attn.q_proj.weight", out, workers=4)
 # a merged parameter, filled in place: each piece lands at its byte offset, largest first
 pieces = [(name, offset) for name, offset in plan]
 archive.decode_into_many(pieces, merged, "bfloat16", workers=16)
+
+# of some stored tensors, the ones this decoder cannot read yet (usually none)
+lacking = archive.unsupported(names)
 ```
 
 `decode_into` and `decode_into_many` take a contiguous torch tensor of the dtype (or a
@@ -122,6 +137,13 @@ GIL while they run, so other Python threads continue, and must leave the output 
 meanwhile. `decode` allocates and hands the result to torch as DLPack, without a copy.
 The module was checked against the Python package on the same published-archive
 samples as the command line: zero mismatches, on 1 and 16 threads.
+
+**`waeq` uses this module when it is installed.** `EquationCausalLM.from_waeq(archive,
+workers=16)` fills the stacked expert parameters of a mixture-of-experts model through
+`decode_into_many` when every piece of them is one `unsupported` does not list (the
+default, `decoder="auto"`); `decoder="native"` needs the module, and `decoder="python"`
+keeps the package's forked processes. With 16 threads Flint-1.1 4-bit loads in 4.1 s
+against 38.9 s for the processes, with the same SHA-256 over every stacked parameter.
 
 ## As a Rust library
 
@@ -145,8 +167,9 @@ let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 | `src/trajectory.rs` | the weights that combine basis tensors into a member |
 | `src/decode.rs` | the codec dispatch, the chunked page decode |
 | `src/bits.rs`, `src/convert.rs` | bit unpacking; casts that match torch |
+| `src/lookup.rs` | the table lookup of a page's coordinates, 64 at a time with AVX-512 |
 | `src/parallel.rs` | spreading page chunks over threads |
-| `py/` | the Python module: `Archive.decode_into`, `decode_into_many`, `decode` |
+| `py/` | the Python module: `Archive.decode_into`, `decode_into_many`, `decode`, `unsupported` |
 | `tools/build_python.sh` | builds the module into `target/python/` |
 | `tools/archive_hashes.py`, `tools/check_binding.py` | the same tensors decoded by the Python package, by the command line and by the module |
 | `tools/make_golden.py` | regenerates `tests/golden/` with the Python package |
