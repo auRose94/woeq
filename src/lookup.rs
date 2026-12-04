@@ -7,8 +7,6 @@
 //! of 4 and 6 bits whose elements are bfloat16 or float16 are taken 64 at a time with
 //! AVX-512 where the CPU has the instructions; everything else goes one at a time.
 
-use std::sync::OnceLock;
-
 /// How the coordinates of a page-coded blob are looked up in its tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
@@ -32,6 +30,8 @@ impl Lookup {
 
 #[cfg(target_arch = "x86_64")]
 fn has_the_instructions() -> bool {
+    use std::sync::OnceLock;
+
     static YES: OnceLock<bool> = OnceLock::new();
     *YES.get_or_init(|| {
         std::arch::is_x86_feature_detected!("avx512f")
@@ -208,7 +208,9 @@ mod wide {
     }
 }
 
-/// Coordinate `i` of a stream of 4- or 6-bit fields, read one at a time.
+/// Coordinate `i` of a stream of 4- or 6-bit fields, read one at a time: the block's
+/// last few, and the reading the vector path is held to.
+#[cfg(target_arch = "x86_64")]
 fn coordinate(packed: &[u8], i: usize, bits: u32) -> u8 {
     let bit = i * bits as usize;
     let byte = bit >> 3;
@@ -242,21 +244,21 @@ mod tests {
         }
     }
 
-    /// A small xorshift, so that the test needs no random number crate.
-    struct Noise(u64);
-
-    impl Noise {
-        fn byte(&mut self) -> u8 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0 as u8
-        }
-    }
-
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_vector_lookup_picks_what_the_loop_picks() {
+        /// A small xorshift, so that the test needs no random number crate.
+        struct Noise(u64);
+
+        impl Noise {
+            fn byte(&mut self) -> u8 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 as u8
+            }
+        }
+
         if !has_the_instructions() {
             eprintln!("this CPU has not the instructions the vector path needs");
             return;
@@ -283,6 +285,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_coordinate_read_one_at_a_time_is_the_field_the_stream_holds() {
         // 4 bits: 0x21 holds 1 then 2. 6 bits: 0x21 0x43 0x65 holds 0x21, 0x0c, 0x14, 0x19.
