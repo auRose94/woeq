@@ -375,10 +375,10 @@ __device__ __forceinline__ void group_table(float y, int knot, int round_mode, c
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         int lane = GROUP * (threadIdx.x / GROUP) + c.interval[q];
-        float yi = __shfl_sync(~0ull, y, lane);
-        float yii = __shfl_sync(~0ull, y, lane + 1);
-        float mi = __shfl_sync(~0ull, m, lane);
-        float mii = __shfl_sync(~0ull, m, lane + 1);
+        float yi = __shfl(y, lane);
+        float yii = __shfl(y, lane + 1);
+        float mi = __shfl(m, lane);
+        float mii = __shfl(m, lane + 1);
         float value = ((c.basis[q][0] * yi + c.basis[q][1] * mi) + c.basis[q][2] * yii) + c.basis[q][3] * mii;
         out[2 * knot + q] = round_level(value, round_mode);
     }
