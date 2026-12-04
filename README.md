@@ -273,11 +273,22 @@ to a value no product gives, so a kernel that leaves a row unwritten cannot pass
 
 That is the weight products of one token, nothing else: no attention, no prefill (several
 columns at once), no sampling, with the token's tensors in as few launches as there are
-widths and lengths of run. The example's other line waits for the device after every launch
-of a layer, which costs it 6 ms on the 27B, 4 on Flint and 3 on the 1.5B. A plain streaming
-read of this GPU takes 240 GB/s from the same file pages: the kernel reads at 210 GB/s on
-the 27B, so what is left there belongs to the memory, at 180 on Flint and at 185 on the
-1.5B, whose rows are short, so what each block spends before its first product weighs more.
+widths and lengths of run. A model cannot run that way: one layer needs the last one's
+outputs. [Matmul::launch] makes a layer's launches and leaves them to the device, each
+launch's jobs in their own slot of a ring, and [Matmul::wait] waits for a whole series at
+once. Waiting after every layer instead costs 6 ms on the 27B, 4 on Flint and 3 on the 1.5B;
+queued, a pass a layer at a time takes 68.9 ms on the 27B for 63.9 as one launch, 95.4 for
+93.0 at 6 bits, 10.0 on Flint for 7.2 and 6.4 on the 1.5B for 4.7. A wait after each layer is
+worth about 20 µs a layer; the rest of the gap is the device's, each launch filling with
+blocks and draining (a launch of nothing, queued, costs 1.7 µs). On Flint the one-launch
+figure also owes something to its order: the archive lists tensors by name, which keeps rows
+of one width together, and the same tensors a layer at a time take 9.3 ms in one launch, 29%
+more, since the kernel for runs of rows is slower with blocks of different widths in flight.
+The 27B and the 1.5B do not mind the order. `hip_bench ARCHIVE waits dense|moe` prints all of
+this for an archive. A plain streaming read of this GPU takes 240 GB/s from the same file
+pages: the kernel reads at 210 GB/s on the 27B, so what is left there belongs to the memory,
+at 180 on Flint and at 185 on the 1.5B, whose rows are short, so what each block spends before
+its first product weighs more.
 At 6 bits a token reads half again as many bytes for the same elements, and the kernel stays
 at the memory's limit: 214 GB/s on the 27B and 207 on Flint. Through the generic kernel,
 which took every 6-bit tensor before, the same three tokens took 341, 46 and 22 ms.
@@ -289,6 +300,7 @@ cargo run --release --features hip --example hip_bench -- model.waeq check
 cargo run --release --features hip --example hip_bench -- model.waeq profile dense   # a pass, shape by shape
 cargo run --release --features hip --example hip_bench -- model.waeq dense 5
 cargo run --release --features hip --example hip_bench -- model.waeq moe 5
+cargo run --release --features hip --example hip_bench -- model.waeq waits dense   # a layer at a time
 ```
 
 The example measures the kernel on small matrices first and refuses a launch its rate

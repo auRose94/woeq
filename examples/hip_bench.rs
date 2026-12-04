@@ -6,6 +6,7 @@
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE check [SAMPLE]
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE dense [REPEATS] [LAYERS]
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE moe [REPEATS]
+//! cargo run --release --features hip --example hip_bench -- ARCHIVE waits [dense|moe]
 //! ```
 //!
 //! `dense` takes every page tensor of a text model's layers, what one token reads of a
@@ -31,7 +32,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: hip_bench ARCHIVE check [SAMPLE] | profile [dense|moe] | dense [REPEATS] [LAYERS] | moe [REPEATS]"
+            "usage: hip_bench ARCHIVE check [SAMPLE] | profile [dense|moe] | dense [REPEATS] [LAYERS] | moe [REPEATS] | waits [dense|moe]"
         );
         std::process::exit(2);
     }
@@ -86,6 +87,12 @@ fn main() {
             let kind = args.get(3).map_or("dense", String::as_str);
             let rate = probe(&mut matmul, &set);
             profile(&mut matmul, &set, kind, rate);
+        }
+        "waits" => {
+            // What a launch and a wait cost, and what a pass spends on them.
+            let kind = args.get(3).map_or("dense", String::as_str);
+            let rate = probe(&mut matmul, &set);
+            waits(&mut matmul, &set, kind, rate, OutDtype::BFloat16);
         }
         "dense" | "moe" => {
             let (repeats, limit) = match args.get(4).and_then(|n| n.parse::<u32>().ok()) {
@@ -347,6 +354,143 @@ fn profile(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64) {
     if more > 0 {
         let rest: f64 = lines[22..].iter().map(|line| line.0).sum();
         println!("  ... {more} more shapes, {:.3} ms", rest * 1e3);
+    }
+}
+
+/// What one launch and one wait cost on this device, measured on the smallest matrix of
+/// ordinary shape; and what a pass of the token's tensors spends beyond its products when its
+/// launches are the fewest, when each layer's are waited for as they are made, and when they
+/// are all queued and waited for together. The medians of nine passes after a warm-up.
+fn waits(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64, dtype: OutDtype) {
+    let small = set
+        .tensors
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.cols().is_multiple_of(8) && t.rows() >= 64)
+        .map(|(i, _)| i as u32)
+        .min_by_key(|&i| set.tensors[i as usize].numel())
+        .expect("a matrix of ordinary shape to measure a launch on");
+    let t = &set.tensors[small as usize];
+    let latency = matmul.latency(small, 200).expect("the latency");
+    println!(
+        "one launch of {} [{},{}]: the launch call {:.1} us; the wait after it {:.1} us for the device, {:.1} us for the stream, {:.1} us for a flag",
+        t.name,
+        t.rows(),
+        t.cols(),
+        latency.launch * 1e6,
+        latency.device * 1e6,
+        latency.stream * 1e6,
+        latency.poll * 1e6
+    );
+    // What the stream charges for a launch by itself: ten thousand of nothing, queued.
+    let mut nothing = Vec::new();
+    for _ in 0..30 {
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            matmul.launch_nothing().expect("the launch");
+        }
+        matmul.wait().expect("the wait");
+        nothing.push(started.elapsed().as_secs_f64() * 1e6 / 10_000.0);
+    }
+    nothing.remove(0);
+    nothing.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "a launch of nothing, ten thousand queued: {:.2} us a launch",
+        nothing[nothing.len() / 2]
+    );
+
+    let indices = token_indices(set, kind, u32::MAX);
+    let mut groups: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+    for &i in &indices {
+        groups
+            .entry(layer_of(&set.tensors[i as usize].name))
+            .or_default()
+            .push(i);
+    }
+    let layers: Vec<&[u32]> = groups.values().map(Vec::as_slice).collect();
+    let launches = layers
+        .iter()
+        .map(|layer| matmul.launches(layer))
+        .sum::<usize>();
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.total_cmp(b));
+        values[values.len() / 2]
+    };
+
+    // A pass a layer at a time, each layer's launches made together: waited for as they are
+    // made, or left to queue until the pass is done.
+    let layered = |matmul: &mut Matmul, queue: bool| -> Result<f64, String> {
+        let started = std::time::Instant::now();
+        for layer in &layers {
+            if queue {
+                matmul
+                    .launch(layer, dtype)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                matmul
+                    .multiply(layer, dtype)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if queue {
+            matmul.wait().map_err(|error| error.to_string())?;
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        if seconds > ABORT_SECONDS {
+            return Err(format!(
+                "the pass took {seconds:.2} s, over the {ABORT_SECONDS} s limit; stopping"
+            ));
+        }
+        Ok(seconds)
+    };
+    let mut fewest = Vec::new();
+    let mut waited = Vec::new();
+    let mut queued = Vec::new();
+    for _ in 0..10 {
+        fewest.push(pass(matmul, set, &indices, rate, dtype).expect("the pass") * 1e3);
+        waited.push(layered(matmul, false).expect("the pass") * 1e3);
+        queued.push(layered(matmul, true).expect("the pass") * 1e3);
+    }
+    // The first pass of each warmed the caches up.
+    for values in [&mut fewest, &mut waited, &mut queued] {
+        values.remove(0);
+    }
+    let (fewest, waited, queued) = (
+        median(&mut fewest),
+        median(&mut waited),
+        median(&mut queued),
+    );
+    let beyond = |ms: f64| (ms - fewest) * 1e3 / layers.len() as f64;
+    println!(
+        "{kind}: fewest launches {fewest:.3} ms; a layer at a time, {launches} launches over {} groups, each waited for: \
+         {waited:.3} ms, {:.1} us a group beyond the products; the same launches queued and waited for once: \
+         {queued:.3} ms, {:.1} us a group",
+        layers.len(),
+        beyond(waited),
+        beyond(queued)
+    );
+
+    // How much of the fewest launches' time is the order they go in: the same tensors a
+    // group at a time, in one launch.
+    let grouped: Vec<u32> = layers
+        .iter()
+        .flat_map(|layer| layer.iter().copied())
+        .collect();
+    if grouped != indices {
+        let mut times = [Vec::new(), Vec::new()];
+        for _ in 0..10 {
+            for (out, range) in times.iter_mut().zip([&grouped[..], &indices[..]]) {
+                out.push(pass(matmul, set, range, rate, dtype).expect("the pass") * 1e3);
+            }
+        }
+        for values in &mut times {
+            values.remove(0);
+        }
+        println!(
+            "  the same groups in one launch: {:.3} ms a group at a time, {:.3} ms in the set's order",
+            median(&mut times[0]),
+            median(&mut times[1])
+        );
     }
 }
 

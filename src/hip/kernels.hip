@@ -958,7 +958,25 @@ int wq_table(const Job* jobs, long long page, float* out) {
     return (int)hipGetLastError();
 }
 
+// Writes `value` where the host can read it: queued last, it tells the host the stream is done.
+__global__ void wq_flag(unsigned int* flag, unsigned int value) { if (threadIdx.x == 0) *flag = value; }
+
+int wq_mark(unsigned int* flag, unsigned int value) {
+    wq_flag<<<dim3(1), dim3(64), 0, 0>>>(flag, value);
+    return (int)hipGetLastError();
+}
+
+// Does nothing: the price of a launch by itself, queued after the others of its stream.
+__global__ void wq_nothing() {}
+
+int wq_launch_nothing() {
+    wq_nothing<<<dim3(1), dim3(64), 0, 0>>>();
+    return (int)hipGetLastError();
+}
+
 int wq_sync() { return (int)hipDeviceSynchronize(); }
+
+int wq_stream_sync() { return (int)hipStreamSynchronize(0); }
 
 const char* wq_error_string(int code) { return hipGetErrorString((hipError_t)code); }
 

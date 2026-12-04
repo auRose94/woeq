@@ -133,8 +133,9 @@ impl Shared {
         unsafe { slice::from_raw_parts_mut(self.host.cast::<f32>(), len) }
     }
 
-    pub(crate) fn i64s(&mut self, len: usize) -> &mut [i64] {
-        unsafe { slice::from_raw_parts_mut(self.host.cast::<i64>(), len) }
+    /// `len` values from `at`, in values.
+    pub(crate) fn i64s_at(&mut self, at: usize, len: usize) -> &mut [i64] {
+        unsafe { slice::from_raw_parts_mut(self.host.cast::<i64>().add(at), len) }
     }
 }
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use woeq::container::Archive;
 use woeq::dtype::OutDtype;
-use woeq::hip::{CHECK_LIMIT, Check, Device, MAX_LEVELS, Matmul, check};
+use woeq::hip::{CHECK_LIMIT, Check, Device, MAX_LEVELS, Matmul, check, pattern};
 use woeq::pages::page_tensors;
 
 fn golden(name: &str) -> PathBuf {
@@ -80,4 +80,142 @@ fn pages_beyond_the_tables_are_refused() {
     let error = Matmul::new(&mapped, &set, archive.payload_start()).unwrap_err();
     assert!(matches!(error, woeq::Error::Unsupported(_)), "{error}");
     eprintln!("refused: {error}");
+}
+
+/// The golden archive's tensors within the kernels' tables, on a `Matmul`, given to `with`
+/// with their indices.
+fn on_golden(with: impl FnOnce(&mut Matmul, &[u32])) {
+    let archive = Archive::open(golden("small.waeq")).unwrap();
+    let device = Device::new().expect("a HIP device");
+    let mapped = device.map(archive.path()).unwrap();
+    let mut set = page_tensors(&archive).unwrap();
+    set.tensors
+        .retain(|t| set.curves[t.curve].num_levels() <= MAX_LEVELS);
+    let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
+    let indices: Vec<u32> = (0..set.tensors.len() as u32).collect();
+    with(&mut matmul, &indices);
+}
+
+/// Every tensor's input set to the check's pattern.
+fn set_inputs(matmul: &mut Matmul, indices: &[u32]) {
+    for &i in indices {
+        let cols = matmul.tensors()[i as usize].cols() as usize;
+        matmul.set_input(i as usize, &pattern(cols));
+    }
+}
+
+/// The outputs of `indices`, each as it stands.
+fn outputs(matmul: &Matmul, indices: &[u32]) -> Vec<Vec<f32>> {
+    indices
+        .iter()
+        .map(|&i| matmul.output(i as usize).unwrap())
+        .collect()
+}
+
+fn same_bits(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.iter().map(Vec::len).eq(b.iter().map(Vec::len))
+        && a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[test]
+fn launches_left_to_the_device_give_what_waiting_for_each_does() {
+    on_golden(|matmul, indices| {
+        set_inputs(matmul, indices);
+        matmul.multiply(indices, OutDtype::BFloat16).unwrap();
+        let waited = outputs(matmul, indices);
+        // A few tensors at a time, none of them waited for until the end.
+        for chunk in indices.chunks(3) {
+            matmul.launch(chunk, OutDtype::BFloat16).unwrap();
+        }
+        matmul.wait().unwrap();
+        assert!(same_bits(&waited, &outputs(matmul, indices)));
+        // The same, a tensor at a time, with a launch of nothing after each.
+        for &i in indices {
+            matmul.launch(&[i], OutDtype::BFloat16).unwrap();
+            matmul.launch_nothing().unwrap();
+        }
+        matmul.wait().unwrap();
+        assert!(same_bits(&waited, &outputs(matmul, indices)));
+    });
+}
+
+#[test]
+fn a_full_ring_waits_before_a_slot_is_refilled() {
+    on_golden(|matmul, indices| {
+        let dtype = OutDtype::BFloat16;
+        let depth = matmul.queue_depth();
+        // Each tensor's product of the check's pattern.
+        set_inputs(matmul, indices);
+        let reference: Vec<Vec<f32>> = indices
+            .iter()
+            .map(|&i| {
+                matmul.multiply(&[i], dtype).unwrap();
+                matmul.output(i as usize).unwrap()
+            })
+            .collect();
+        // Then every output made something else, so that a launch the device never ran as
+        // it was placed cannot pass for one that wrote.
+        for &i in indices {
+            let cols = matmul.tensors()[i as usize].cols() as usize;
+            matmul.set_input(
+                i as usize,
+                &pattern(cols).iter().map(|v| -v).collect::<Vec<_>>(),
+            );
+        }
+        matmul.multiply(indices, dtype).unwrap();
+        set_inputs(matmul, indices);
+
+        // The ring filled with a different tensor in each launch, 32 jobs of it so that the
+        // device falls behind the host, then more launches of one tensor left out of them:
+        // they refill the slots of launches the device may not have come to.
+        let others: Vec<u32> = indices.iter().copied().skip(1).collect();
+        let started = std::time::Instant::now();
+        for k in 0..depth {
+            let long = vec![others[k % others.len()]; 32];
+            matmul.launch(&long, dtype).unwrap();
+        }
+        for _ in 0..24 {
+            matmul.launch(&[indices[0]; 32], dtype).unwrap();
+        }
+        let queued = started.elapsed();
+        matmul.wait().unwrap();
+        eprintln!(
+            "the ring filled in {queued:?}; the wait after it took {:?}",
+            started.elapsed() - queued
+        );
+        for (&i, want) in indices.iter().zip(&reference) {
+            let got = matmul.output(i as usize).unwrap();
+            assert!(
+                same_bits(std::slice::from_ref(want), std::slice::from_ref(&got)),
+                "{} differs after launches the ring gave it no time for",
+                matmul.tensors()[i as usize].name
+            );
+        }
+    });
+}
+
+#[test]
+fn a_pass_launches_one_kernel_a_kind() {
+    on_golden(|matmul, indices| {
+        // What gives a tensor its kernel: the generic one, the published one, or the one
+        // for runs of rows, which is compiled for a width of page and a length of run.
+        let kinds: std::collections::BTreeSet<(u8, u32, Option<u64>)> = matmul
+            .tensors()
+            .iter()
+            .map(|t| {
+                if t.tiled() {
+                    (2, t.bits, t.run_rows())
+                } else if t.published() {
+                    (1, 0, None)
+                } else {
+                    (0, 0, None)
+                }
+            })
+            .collect();
+        assert_eq!(matmul.launches(indices), kinds.len());
+        assert_eq!(matmul.launches(&[]), 0);
+    });
 }

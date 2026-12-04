@@ -36,6 +36,12 @@ const TILE_BITS: [u32; 4] = [3, 4, 5, 6];
 /// The lengths of run, in rows, that kernel is compiled for; `kernels.hip` has the same.
 const TILE_STEPS: [u64; 2] = [1, 2];
 
+/// Launches whose jobs may be on the device at once, a slot of the job buffers each: a
+/// kernel the device has not come to yet still finds its jobs when the host has gone on.
+const SLOTS: usize = 64;
+/// How long a wait looks for its flag before it asks the runtime, whose wait reports a fault.
+const FLAG_SECONDS: f64 = 2.0;
+
 /// Which of the product kernels a launch takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kernel {
@@ -73,6 +79,19 @@ struct Counts {
     tiles: i64,
 }
 
+/// What one launch and one wait cost on a device, in seconds; see [Matmul::latency].
+#[derive(Clone, Copy, Debug)]
+pub struct Latency {
+    /// The host's time in the launch call.
+    pub launch: f64,
+    /// The host's time waiting afterwards for the whole device.
+    pub device: f64,
+    /// The host's time waiting afterwards for the stream.
+    pub stream: f64,
+    /// The host's time until a flag written after the launch reads back.
+    pub poll: f64,
+}
+
 /// A matrix-vector product from the pages of an archive's tensors, on the device.
 ///
 /// The archive is read where [MappedArchive] holds it. Each tensor's input lives in memory
@@ -90,10 +109,21 @@ pub struct Matmul<'a> {
     /// The curves' arrays, then their table at `table_at`.
     curves: Shared,
     table_at: usize,
+    /// The jobs of a launch: `SLOTS` slots of `slot_jobs`.
     jobs: Shared,
+    slot_jobs: usize,
+    /// The counts before each job of a launch, for the three kernels: `SLOTS` slots of
+    /// `slot_prefix` each.
     page_prefix: Shared,
     row_prefix: Shared,
     tile_prefix: Shared,
+    slot_prefix: usize,
+    /// The slot the next launch fills, and how many launches since the last wait hold one.
+    next_slot: usize,
+    queued: usize,
+    /// Where a wait's flag is written, and the value the last wait asked for.
+    flag: Shared,
+    mark: u32,
 }
 
 impl fmt::Debug for Matmul<'_> {
@@ -145,6 +175,7 @@ impl<'a> Matmul<'a> {
             output += tensor.rows() as i64;
         }
 
+        let tensors = set.tensors.len();
         let float_count: usize = set
             .curves
             .iter()
@@ -212,6 +243,9 @@ impl<'a> Matmul<'a> {
             }
         }
 
+        let flag = Shared::new(64, "allocating the flag")?;
+        // Zero, a value no wait asks for.
+        unsafe { *flag.host.cast::<u32>() = 0 };
         Ok(Matmul {
             placed,
             inputs: Shared::new(
@@ -227,21 +261,27 @@ impl<'a> Matmul<'a> {
             table_at,
             curves,
             jobs: Shared::new(
-                set.tensors.len() * size_of::<Job>() + 64,
+                SLOTS * tensors * size_of::<Job>() + 64,
                 "allocating the jobs",
             )?,
+            slot_jobs: tensors,
             page_prefix: Shared::new(
-                (set.tensors.len() + 1) * size_of::<i64>() + 64,
+                SLOTS * (tensors + 1) * size_of::<i64>() + 64,
                 "allocating the page counts",
             )?,
             row_prefix: Shared::new(
-                (set.tensors.len() + 1) * size_of::<i64>() + 64,
+                SLOTS * (tensors + 1) * size_of::<i64>() + 64,
                 "allocating the row counts",
             )?,
             tile_prefix: Shared::new(
-                (set.tensors.len() + 1) * size_of::<i64>() + 64,
+                SLOTS * (tensors + 1) * size_of::<i64>() + 64,
                 "allocating the counts of runs",
             )?,
+            slot_prefix: tensors + 1,
+            next_slot: 0,
+            queued: 0,
+            flag,
+            mark: 0,
             set,
         })
     }
@@ -253,16 +293,22 @@ impl<'a> Matmul<'a> {
 
     /// Writes the input of tensor `index`: one value for each of its columns.
     ///
-    /// Panics when there is no such tensor or the values do not number its columns.
+    /// Waits first for launches made and not waited for, which read the inputs they were
+    /// given. Panics when there is no such tensor or the values do not number its columns.
     pub fn set_input(&mut self, index: usize, values: &[f32]) {
-        let placed = &self.placed[index];
-        let cols = placed.cols as usize;
+        let (cols, at) = (
+            self.placed[index].cols as usize,
+            self.placed[index].input as usize,
+        );
         assert!(
             values.len() == cols,
             "{cols} values make an input, not {}",
             values.len()
         );
-        let at = placed.input as usize;
+        if self.queued > 0 {
+            self.wait()
+                .expect("waiting for the launches that read the inputs");
+        }
         self.inputs.f32s(at + cols)[at..].copy_from_slice(values);
     }
 
@@ -271,38 +317,105 @@ impl<'a> Matmul<'a> {
         kernel.takes(&self.set.tensors[index as usize])
     }
 
-    /// `y = W x` for each tensor of `indices`, its levels rounded to `dtype`, and waits for
-    /// the device. Returns the seconds the launches took. Every output is overwritten.
+    /// `y = W x` for each tensor of `indices`, its levels rounded to `dtype`: [Matmul::launch],
+    /// then [Matmul::wait]. Returns the seconds the two took. Every output is overwritten.
     /// A tensor goes to one of three kernels: the generic one, the published one, or the one
     /// for runs of rows, which takes a width of page and a length of run at a time.
     pub fn multiply(&mut self, indices: &[u32], dtype: OutDtype) -> Result<f64> {
-        let mut seconds = 0.0;
-        for kernel in [Kernel::Generic, Kernel::Published] {
-            let group: Vec<u32> = indices
-                .iter()
-                .copied()
-                .filter(|&i| self.takes(kernel, i))
-                .collect();
-            seconds += self.multiply_with(&group, dtype, kernel)?;
-        }
-        for bits in TILE_BITS {
-            for step in TILE_STEPS {
-                let of_kind = |i: u32| {
-                    let t = &self.set.tensors[i as usize];
-                    t.bits == bits && t.run_rows() == Some(step)
-                };
-                let group: Vec<u32> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.takes(Kernel::Tiled, i) && of_kind(i))
-                    .collect();
-                seconds += self.multiply_with(&group, dtype, Kernel::Tiled)?;
-            }
-        }
-        Ok(seconds)
+        let started = Instant::now();
+        self.launch(indices, dtype)?;
+        self.wait()?;
+        Ok(started.elapsed().as_secs_f64())
     }
 
-    /// The outputs of tensor `index` from the last [Matmul::multiply]: one value a row.
+    /// [Matmul::multiply] without the wait: the launches are made, in the stream's order, and
+    /// left to the device. [Matmul::wait] then waits for a whole series of them at once;
+    /// [Matmul::output] is ordered after them by the stream, and [Matmul::set_input] waits
+    /// for them itself.
+    ///
+    /// Each launch's jobs wait in their own slot of a ring, so a kernel the device has not
+    /// come to yet still finds them when the host has gone on. A launch made while every slot
+    /// is taken waits first: a caller that never waits loses the overlap, and nothing else.
+    pub fn launch(&mut self, indices: &[u32], dtype: OutDtype) -> Result<()> {
+        for (kernel, group) in self.groups(indices) {
+            self.launch_with(&group, dtype, kernel)?;
+        }
+        Ok(())
+    }
+
+    /// Queues a launch that does nothing, for a caller measuring what a launch costs by itself.
+    pub fn launch_nothing(&mut self) -> Result<()> {
+        ffi::check(unsafe { ffi::wq_launch_nothing() }, "launching nothing")
+    }
+
+    /// How many launches [Matmul::wait] can leave to the device before one waits for it.
+    pub fn queue_depth(&self) -> usize {
+        SLOTS
+    }
+
+    /// Waits until the device has run every launch so far; at once, when none is outstanding.
+    pub fn wait(&mut self) -> Result<()> {
+        if self.queued == 0 {
+            return Ok(());
+        }
+        let mark = self.mark()?;
+        let flag = self.flag.host.cast::<u32>();
+        let started = Instant::now();
+        // The host watches for the flag without a call into the runtime, which costs less;
+        // a flag long in coming is left to the runtime's own wait, which reports a fault.
+        while unsafe { std::ptr::read_volatile(flag) } != mark
+            && started.elapsed().as_secs_f64() < FLAG_SECONDS
+        {
+            std::hint::spin_loop();
+        }
+        if unsafe { std::ptr::read_volatile(flag) } != mark {
+            ffi::check(unsafe { ffi::wq_sync() }, "waiting for the products")?;
+        }
+        self.queued = 0;
+        Ok(())
+    }
+
+    /// Asks the stream for a flag no earlier wait asked for, and returns it.
+    fn mark(&mut self) -> Result<u32> {
+        self.mark = self.mark % u32::MAX + 1;
+        ffi::check(
+            unsafe { ffi::wq_mark(self.flag.dev.cast::<u32>(), self.mark) },
+            "marking the stream",
+        )?;
+        Ok(self.mark)
+    }
+
+    /// How many launches [Matmul::multiply] makes for `indices`: one a kernel and, for the
+    /// kernel for runs of rows, one a width of page and length of run.
+    pub fn launches(&self, indices: &[u32]) -> usize {
+        self.groups(indices).len()
+    }
+
+    /// The tensors of `indices` by the kernel that takes them, empty groups left out.
+    fn groups(&self, indices: &[u32]) -> Vec<(Kernel, Vec<u32>)> {
+        let of = |predicate: &dyn Fn(u32) -> bool| -> Vec<u32> {
+            indices.iter().copied().filter(|&i| predicate(i)).collect()
+        };
+        let mut groups: Vec<(Kernel, Vec<u32>)> = [Kernel::Generic, Kernel::Published]
+            .map(|kernel| (kernel, of(&|i| self.takes(kernel, i))))
+            .to_vec();
+        for bits in TILE_BITS {
+            for step in TILE_STEPS {
+                groups.push((
+                    Kernel::Tiled,
+                    of(&|i| {
+                        let t = &self.set.tensors[i as usize];
+                        self.takes(Kernel::Tiled, i) && t.bits == bits && t.run_rows() == Some(step)
+                    }),
+                ));
+            }
+        }
+        groups.retain(|(_, group)| !group.is_empty());
+        groups
+    }
+
+    /// The outputs of tensor `index` from the last launches, which the copy is ordered
+    /// after: one value a row.
     pub fn output(&self, index: usize) -> Result<Vec<f32>> {
         let placed = &self.placed[index];
         self.outputs
@@ -312,6 +425,7 @@ impl<'a> Matmul<'a> {
     /// The outputs of tensor `index` set to a value no product gives, for a check: a kernel
     /// that leaves a row unwritten then cannot pass for one that wrote it.
     pub(crate) fn poison_output(&mut self, index: usize) -> Result<()> {
+        self.wait()?;
         let placed = &self.placed[index];
         self.outputs
             .poison_f32s(placed.output as usize, placed.rows as usize)
@@ -322,16 +436,23 @@ impl<'a> Matmul<'a> {
         &self.set.curves[self.set.tensors[index].curve]
     }
 
-    /// [Matmul::multiply] with one kernel for all of `indices`. The check, which compares the
-    /// kernels, gives each its own tensors.
+    /// [Matmul::launch_with] with one kernel for all of `indices`, then [Matmul::wait]. The
+    /// check, which compares the kernels, gives each its own tensors.
     pub(crate) fn multiply_with(
         &mut self,
         indices: &[u32],
         dtype: OutDtype,
         kernel: Kernel,
-    ) -> Result<f64> {
+    ) -> Result<()> {
+        self.launch_with(indices, dtype, kernel)?;
+        self.wait()
+    }
+
+    /// The jobs of `indices` in the next slot of the ring, launched with `kernel` and not
+    /// waited for.
+    fn launch_with(&mut self, indices: &[u32], dtype: OutDtype, kernel: Kernel) -> Result<()> {
         if indices.is_empty() {
-            return Ok(0.0);
+            return Ok(());
         }
         if kernel == Kernel::Tiled {
             let kind = |i: u32| {
@@ -356,27 +477,40 @@ impl<'a> Matmul<'a> {
                 )));
             }
         }
+        let slot = self.slot()?;
         let round_mode = ffi::round_mode(dtype)?;
-        let counts = self.place(indices, round_mode, null_mut());
+        let counts = self.place(slot, indices, round_mode, null_mut());
         let (prefix, blocks) = match kernel {
             Kernel::Tiled => (&self.tile_prefix, counts.tiles),
             _ => (&self.row_prefix, counts.rows),
         };
-        let started = Instant::now();
+        self.run(slot, prefix, indices.len() as i32, blocks, kernel.mode())
+    }
+
+    /// The next slot of the ring; when every slot holds a launch the device may still be
+    /// reading, that waits first.
+    fn slot(&mut self) -> Result<usize> {
+        if self.queued == SLOTS {
+            self.wait()?;
+        }
+        let slot = self.next_slot;
+        self.next_slot = (slot + 1) % SLOTS;
+        self.queued += 1;
+        Ok(slot)
+    }
+
+    /// One launch of the jobs in `slot`, of kernel `mode`, over `njobs` jobs.
+    fn run(&self, slot: usize, prefix: &Shared, njobs: i32, blocks: i64, mode: i32) -> Result<()> {
+        let (jobs, prefix) = unsafe {
+            (
+                self.jobs.dev.cast::<Job>().add(slot * self.slot_jobs),
+                prefix.dev.cast::<i64>().add(slot * self.slot_prefix),
+            )
+        };
         ffi::check(
-            unsafe {
-                ffi::wq_run(
-                    self.jobs.dev.cast::<Job>(),
-                    prefix.dev.cast::<i64>(),
-                    indices.len() as i32,
-                    blocks,
-                    kernel.mode(),
-                )
-            },
+            unsafe { ffi::wq_run(jobs, prefix, njobs, blocks, mode) },
             "launching the product",
-        )?;
-        ffi::check(unsafe { ffi::wq_sync() }, "waiting for the product")?;
-        Ok(started.elapsed().as_secs_f64())
+        )
     }
 
     /// Tensor `index` decoded on the device: its weights as float32, the levels rounded
@@ -389,41 +523,28 @@ impl<'a> Matmul<'a> {
             self.dense_bytes = bytes;
         }
         let round_mode = ffi::round_mode(dtype)?;
+        let slot = self.slot()?;
         let counts = self.place(
+            slot,
             &[index as u32],
             round_mode,
             self.dense.pointer.cast::<f32>(),
         );
-        ffi::check(
-            unsafe {
-                ffi::wq_run(
-                    self.jobs.dev.cast::<Job>(),
-                    self.page_prefix.dev.cast::<i64>(),
-                    1,
-                    counts.pages,
-                    PAGES,
-                )
-            },
-            "launching the decode",
-        )?;
-        ffi::check(unsafe { ffi::wq_sync() }, "waiting for the decode")?;
+        self.run(slot, &self.page_prefix, 1, counts.pages, PAGES)?;
+        self.wait()?;
         self.dense.download_f32s(0, numel)
     }
 
     /// The sixteen levels the published kernel builds for page `page` of tensor `index`.
     pub(crate) fn table(&mut self, index: usize, page: usize) -> Result<Vec<f32>> {
-        self.place(&[index as u32], 0, null_mut());
+        let slot = self.slot()?;
+        self.place(slot, &[index as u32], 0, null_mut());
+        let jobs = unsafe { self.jobs.dev.cast::<Job>().add(slot * self.slot_jobs) };
         ffi::check(
-            unsafe {
-                ffi::wq_table(
-                    self.jobs.dev.cast::<Job>(),
-                    page as i64,
-                    self.dense.pointer.cast::<f32>(),
-                )
-            },
+            unsafe { ffi::wq_table(jobs, page as i64, self.dense.pointer.cast::<f32>()) },
             "launching the table",
         )?;
-        ffi::check(unsafe { ffi::wq_sync() }, "waiting for the table")?;
+        self.wait()?;
         self.dense.download_f32s(0, 16)
     }
 
@@ -432,19 +553,85 @@ impl<'a> Matmul<'a> {
         unsafe { self.curves.dev.cast::<u8>().add(self.table_at) }.cast()
     }
 
-    /// The jobs of `indices` at the start of the job buffers, with the block count before
+    /// What one launch and one wait cost on this device, in seconds, measured on tensor `index`:
+    /// the host's time to launch, then to wait for the device, for a stream, and for the flag
+    /// [Matmul::wait] watches (medians over `repeats`).
+    pub fn latency(&mut self, index: u32, repeats: usize) -> Result<Latency> {
+        let round_mode = ffi::round_mode(OutDtype::Float32)?;
+        let mut launch = Vec::new();
+        let mut device = Vec::new();
+        let mut stream = Vec::new();
+        let mut poll = Vec::new();
+        let flag = self.flag.host.cast::<u32>();
+        for _ in 0..repeats {
+            let slot = self.slot()?;
+            let counts = self.place(slot, &[index], round_mode, null_mut());
+            let started = Instant::now();
+            self.run(slot, &self.row_prefix, 1, counts.rows, ROWS)?;
+            launch.push(started.elapsed().as_secs_f64());
+            let waited = Instant::now();
+            ffi::check(unsafe { ffi::wq_sync() }, "waiting for the product")?;
+            device.push(waited.elapsed().as_secs_f64());
+            if device.last().copied().unwrap_or(0.0) > 0.5 {
+                return Err(Error::Gpu(
+                    "the probe launch ran long: not measuring further".into(),
+                ));
+            }
+        }
+        for _ in 0..repeats {
+            let slot = self.slot()?;
+            let counts = self.place(slot, &[index], round_mode, null_mut());
+            self.run(slot, &self.row_prefix, 1, counts.rows, ROWS)?;
+            let waited = Instant::now();
+            ffi::check(unsafe { ffi::wq_stream_sync() }, "waiting for the stream")?;
+            stream.push(waited.elapsed().as_secs_f64());
+        }
+        for _ in 0..repeats {
+            let slot = self.slot()?;
+            let counts = self.place(slot, &[index], round_mode, null_mut());
+            self.run(slot, &self.row_prefix, 1, counts.rows, ROWS)?;
+            let mark = self.mark()?;
+            let waited = Instant::now();
+            loop {
+                if unsafe { std::ptr::read_volatile(flag) } == mark {
+                    break;
+                }
+                if waited.elapsed().as_secs_f64() > FLAG_SECONDS {
+                    return Err(Error::Gpu(
+                        "the flag never came: not measuring further".into(),
+                    ));
+                }
+            }
+            poll.push(waited.elapsed().as_secs_f64());
+        }
+        let median = |mut values: Vec<f64>| {
+            values.sort_by(|a, b| a.total_cmp(b));
+            values[values.len() / 2]
+        };
+        let (launch, device) = (median(launch), median(device));
+        Ok(Latency {
+            launch,
+            device,
+            stream: median(stream),
+            poll: median(poll),
+        })
+    }
+
+    /// The jobs of `indices` in slot `slot` of the job buffers, with the block count before
     /// each for every kernel; `dense` is where a decode writes.
-    fn place(&mut self, indices: &[u32], round_mode: i32, dense: *mut f32) -> Counts {
+    fn place(&mut self, slot: usize, indices: &[u32], round_mode: i32, dense: *mut f32) -> Counts {
         // The three count buffers side by side, borrowed one field at a time.
         let curve_table = self.curve_table();
+        let (at, len) = (slot * self.slot_prefix, indices.len() + 1);
         let (pages_at, rows_at, tiles_at) = (
             &mut self.page_prefix,
             &mut self.row_prefix,
             &mut self.tile_prefix,
         );
-        let page_prefix = pages_at.i64s(indices.len() + 1);
-        let row_prefix = rows_at.i64s(indices.len() + 1);
-        let tile_prefix = tiles_at.i64s(indices.len() + 1);
+        let page_prefix = pages_at.i64s_at(at, len);
+        let row_prefix = rows_at.i64s_at(at, len);
+        let tile_prefix = tiles_at.i64s_at(at, len);
+        let jobs = unsafe { self.jobs.host.cast::<Job>().add(slot * self.slot_jobs) };
         let (mut pages, mut rows, mut tiles) = (0i64, 0i64, 0i64);
         for (i, &index) in indices.iter().enumerate() {
             let tensor = &self.set.tensors[index as usize];
@@ -452,7 +639,7 @@ impl<'a> Matmul<'a> {
             let floats = |at: i64| unsafe { self.inputs.dev.cast::<f32>().add(at as usize) };
             unsafe {
                 write(
-                    self.jobs.host.cast::<Job>().add(i),
+                    jobs.add(i),
                     Job {
                         packed: placed.packed,
                         knots: placed.knots,

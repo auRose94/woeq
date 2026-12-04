@@ -78,6 +78,9 @@ unsafe extern "C" {
     pub(crate) fn wq_table(jobs: *const Job, page: i64, out: *mut f32) -> i32;
     pub(crate) fn wq_upload(dev: *mut c_void, host: *const c_void, bytes: usize) -> i32;
     pub(crate) fn wq_sync() -> i32;
+    pub(crate) fn wq_stream_sync() -> i32;
+    pub(crate) fn wq_mark(flag: *mut u32, value: u32) -> i32;
+    pub(crate) fn wq_launch_nothing() -> i32;
     pub(crate) fn wq_error_string(code: i32) -> *const c_char;
 }
 

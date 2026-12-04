@@ -31,6 +31,11 @@
 //! # Ok::<(), woeq::Error>(())
 //! ```
 //!
+//! A layer needs the one before it, so a model runs a layer at a time, and the launches of
+//! those layers can queue: [Matmul::launch] makes them without waiting, each launch's jobs in
+//! their own slot of a ring, and [Matmul::wait] waits for them together, which is worth about
+//! 20 µs a layer over waiting after each.
+//!
 //! Nothing here limits how long a launch runs. On a GPU that also drives a display, a
 //! kernel that outruns the driver's hang limit resets the graphics stack; the guard to
 //! take is in `examples/hip_bench.rs`, which measures the kernel on small tensors first and
@@ -52,4 +57,4 @@ mod matmul;
 
 pub use check::{CHECK_LIMIT, Check, check, pattern};
 pub use device::{Device, MappedArchive};
-pub use matmul::Matmul;
+pub use matmul::{Latency, Matmul};
