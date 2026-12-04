@@ -266,8 +266,10 @@ to a value no product gives, so a kernel that leaves a row unwritten cannot pass
 | A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
 |---|---:|---:|---:|---:|
 | Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 64 ms | 15.5 tokens/s, 197 GiB/s | 12.6 tokens/s |
+| Qwen3.8-27B 6-bit: the same tensors | 18.64 GiB | 93 ms | 10.7 tokens/s, 200 GiB/s | not measured |
 | Qwen2.5-1.5B 6-bit: every page tensor of the text model | 0.95 GiB | 5.5 ms | 180 tokens/s, 172 GiB/s | not measured |
 | Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 7.3 ms | 136 tokens/s, 169 GiB/s | 73.7 tokens/s |
+| Flint-1.1 6-bit: the same tensors | 1.83 GiB | 9.5 ms | 105 tokens/s, 193 GiB/s | not measured |
 
 That is the weight products of one token, nothing else: no attention, no prefill (several
 columns at once), no sampling, with the token's tensors in as few launches as there are
@@ -276,6 +278,9 @@ of a layer, which costs it 6 ms on the 27B, 4 on Flint and 3 on the 1.5B. A plai
 read of this GPU takes 240 GB/s from the same file pages: the kernel reads at 210 GB/s on
 the 27B, so what is left there belongs to the memory, at 180 on Flint and at 185 on the
 1.5B, whose rows are short, so what each block spends before its first product weighs more.
+At 6 bits a token reads half again as many bytes for the same elements, and the kernel stays
+at the memory's limit: 214 GB/s on the 27B and 207 on Flint. Through the generic kernel,
+which took every 6-bit tensor before, the same three tokens took 341, 46 and 22 ms.
 
 ```bash
 cargo test --release --features hip                                # the golden archive, on the GPU
