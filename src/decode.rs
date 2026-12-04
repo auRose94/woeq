@@ -690,20 +690,18 @@ fn decode_page_tensor<E: Element>(
                     .page_size
                     .min(meta.numel as usize - page * meta.page_size);
                 let slots = &mut out[base..base + take];
-                #[cfg(target_arch = "x86_64")]
-                if lookup == Lookup::Avx512 {
-                    // SAFETY: `Lookup::for_page` names this path only on a CPU with the
-                    // instructions and for an element of two bytes, and the chunk's stream
-                    // holds every page's bytes from the page's first.
-                    unsafe {
-                        crate::lookup::gather16(
-                            &scratch.table,
-                            curve.num_levels(),
-                            meta.bits,
-                            &scratch.packed[local * bits_per_page / 8..],
-                            slots,
-                        )
-                    };
+                // SAFETY: `Lookup::for_page` names a vector path only for a CPU with its
+                // instructions and an element of two bytes, and the chunk's stream holds
+                // every page's bytes from the page's first.
+                if unsafe {
+                    lookup.gather16(
+                        &scratch.table,
+                        curve.num_levels(),
+                        meta.bits,
+                        &scratch.packed[local * bits_per_page / 8..],
+                        slots,
+                    )
+                } {
                     continue;
                 }
                 // Byte-aligned chunks were unpacked as a whole; otherwise one page at a time.
