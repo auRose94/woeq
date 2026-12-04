@@ -182,6 +182,8 @@ def small_archive(path: Path) -> dict:
     standalone("empty.weight", torch.empty(0, 16, dtype=torch.bfloat16), cfg("spline_quantile", bits=4))
     # standalone tensors of a hybrid configuration take its page codec
     standalone("emb.weight", source(40, 96, seed=19), cfg(bits=6))
+    # rows of two and a half pages: pages that lie whole inside rows that do not start on one
+    standalone("wide.weight", source(9, 1280, seed=22), cfg("spline_quantile", bits=4))
 
     # the older Chebyshev page codec
     standalone("cheb.weight", source(77, 130, seed=20), cfg("quantile_curve", bits=4))

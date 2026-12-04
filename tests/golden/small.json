@@ -1,5 +1,5 @@
 {
- "payload_sha256": "7c82d1e57c77bfc7a03a3708c0c4650795b28439a3559638360bf0378d6d4046",
+ "payload_sha256": "f9582f8b4e8c592a759d1b8b63408c9bdfa0356963e146ccab47e683639d94ae",
  "tensors": {
   "norm.weight": {
    "float32": {
@@ -319,6 +319,29 @@
     "shape": [
      40,
      96
+    ]
+   }
+  },
+  "wide.weight": {
+   "float32": {
+    "sha256": "3221eb5518fc84952072063d512b64098d7d2ed6d8002f02d5ccd9bb9e1641f7",
+    "shape": [
+     9,
+     1280
+    ]
+   },
+   "bfloat16": {
+    "sha256": "bb33d129587098b6a5270ddce232de3240597cdce7214f25485bc916aa780178",
+    "shape": [
+     9,
+     1280
+    ]
+   },
+   "float16": {
+    "sha256": "0a1b9c571754806a4e68b620dbf95f08ed383a22bdfdb7baa543c1aede49d2f3",
+    "shape": [
+     9,
+     1280
     ]
    }
   },
