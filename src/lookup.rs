@@ -584,9 +584,8 @@ mod neon {
         // last two; the pairs are then interleaved by words into the groups' order.
         let first = vreinterpretq_u16_u8(vqtbl2q_u8(uint8x16x2_t(c0, c1), pairs));
         let last = vreinterpretq_u16_u8(vqtbl2q_u8(uint8x16x2_t(c2, c3), pairs));
-        let (even, odd) = (vzip1q_u16(first, last), vzip2q_u16(first, last));
-        let (even, odd) = (vreinterpretq_u8_u16(even), vreinterpretq_u8_u16(odd));
-        vcombine_u8(vget_low_u8(even), vget_low_u8(odd))
+        // The zip of the low halves holds all four groups: sixteen coordinates.
+        vreinterpretq_u8_u16(vzip1q_u16(first, last))
     }
 
     /// Write to `target` the 16 elements that `indices` pick from the tables, in order;
@@ -609,7 +608,8 @@ mod neon {
             // two at a time and the fifth bit of the coordinate chooses between them.
             let near = vandq_u8(indices, vdupq_n_u8(31));
             let far = vaddq_u8(near, vdupq_n_u8(32));
-            let upper = vshlq_n_u8(vandq_u8(indices, vdupq_n_u8(0x20)), 2);
+            // The select works a bit at a time, so the mask is whole bytes.
+            let upper = vcgeq_u8(indices, vdupq_n_u8(32));
             let lows = uint8x16x4_t(tables[0].0, tables[1].0, tables[2].0, tables[3].0);
             let highs = uint8x16x4_t(tables[0].1, tables[1].1, tables[2].1, tables[3].1);
             (

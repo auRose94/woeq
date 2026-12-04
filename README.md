@@ -63,7 +63,9 @@ bfloat16 and float16, numpy's bit layout. It is checked two ways:
   any number of threads. CI runs this on x86-64 and arm64: the x86-64 runners have AVX2
   and no AVX-512, the arm64 runners NEON, so every run holds those two kernels to the
   loop and decodes the golden files through them. The AVX-512 kernel is held to the loop
-  on the Ryzen above, and a CI job tries it on a CPU QEMU emulates.
+  on the Ryzen above and nowhere else: the most capable CPU QEMU 10.2 emulates has AVX2
+  and none of the AVX-512 groups, so a CI job there runs the AVX2 kernel a second time,
+  an instruction at a time under translation.
 - **The published archives**: samples of Flint-1.1 4-bit (582 tensors), Flint-1.1 6-bit
   (376) and Qwen3.8-27B 4-bit (306), 1,264 tensors and 9.4 billion elements in all, every
   kind of entry, decoded by both decoders and hashed: zero mismatches. The 4-bit samples

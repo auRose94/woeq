@@ -60,14 +60,13 @@ jobs:
           cargo run --release -- encode tests/golden/checkpoint /tmp/checkpoint.waeq --bits 4 --workers 2
           cmp tests/golden/checkpoint.waeq /tmp/checkpoint.waeq
 
-  # The x86-64 runners have AVX2 and leave AVX-512 out, so the 64-wide kernel is run here
-  # on a CPU QEMU emulates with every instruction it knows. Whether that includes the four
-  # AVX-512 groups the kernel needs is what this job finds out: it is allowed to fail
-  # until that is known, and says which path the emulated CPU took.
+  # The x86-64 runners have AVX2 and leave AVX-512 out, and so does the most capable CPU
+  # QEMU 10.2 emulates: this job runs the AVX2 kernel once more, an instruction at a time
+  # under translation, and says which path the emulated CPU takes. The AVX-512 kernel is
+  # checked only on a CPU that has the instructions.
   avx512:
-    name: The AVX-512 lookup under QEMU
+    name: The lookup under QEMU
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
 
@@ -81,7 +80,7 @@ jobs:
       - name: Build the library's tests
         run: cargo test --release --lib --no-run
 
-      - name: The lookup tests on an emulated CPU with every instruction QEMU knows
+      - name: The lookup tests on the most capable CPU QEMU emulates
         shell: bash
         run: |
           # The path of the test binary, in whichever layout this cargo builds in.
