@@ -26,7 +26,8 @@ pub struct Check {
     pub tensors: usize,
     /// Tensors whose decode on the GPU differs from the CPU decoder's, with the dtype.
     pub dense: Vec<String>,
-    /// Tensors whose product from another kernel differs from the generic kernel's.
+    /// Tensors whose product from another kernel, or from a batch's, differs from the
+    /// generic kernel's for the same input.
     pub products: Vec<String>,
     /// Tensors whose first page's table differs from the curve's levels.
     pub tables: Vec<String>,
@@ -72,7 +73,12 @@ impl fmt::Display for Check {
 
 /// An input of `cols` values: the same pattern every time, so that a run can be repeated.
 pub fn pattern(cols: usize) -> Vec<f32> {
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    seeded(cols, 0x9E37_79B9_7F4A_7C15)
+}
+
+/// [pattern] from another seed, for the other inputs of a batch.
+fn seeded(cols: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed;
     (0..cols)
         .map(|_| {
             state = state
@@ -161,6 +167,9 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 ///   and its table for the first page is the curve's levels.
 /// - On the rows that fill whole pages, in runs of one row or two and at every width the
 ///   tiled kernel takes, its product is the generic kernel's bits too.
+/// - Three inputs at once through the batch's kernels, the generic one's and, on the rows
+///   that are whole pages, the one for runs of one row: every input's product is the bits of
+///   that input's product alone.
 /// - No kernel passes on what another left: every product starts from a value no product
 ///   gives, so a kernel that leaves part of its output unwritten is caught.
 pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) -> Result<Check> {
@@ -174,7 +183,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
         .collect();
     let step = (candidates.len() / sample).max(1);
     for index in candidates.into_iter().step_by(step).take(sample) {
-        let (name, cols, rows, published, tiled) = {
+        let (name, cols, rows, published, tiled, whole_rows) = {
             let t = &matmul.tensors()[index];
             (
                 t.name.clone(),
@@ -182,6 +191,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                 t.rows() as usize,
                 t.published(),
                 t.tiled(),
+                t.tiled() && t.run_rows() == Some(1),
             )
         };
         let input = pattern(cols);
@@ -251,6 +261,40 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                     report
                         .products
                         .push(format!("{name} as {dtype:?}, {kernel:?}"));
+                }
+            }
+        }
+
+        // The batch: three inputs at once through each of the batch's kernels, every one of
+        // them from what no product gives, against each input's product alone.
+        for dtype in [OutDtype::Float32, OutDtype::BFloat16] {
+            let inputs = [input.clone(), seeded(cols, 1), seeded(cols, 2)];
+            let mut alone = Vec::new();
+            for values in &inputs {
+                matmul.set_input(index, values);
+                matmul.multiply_with(&[index as u32], dtype, Kernel::Generic)?;
+                alone.push(matmul.output(index).to_vec());
+            }
+            let mut all = Vec::new();
+            for values in &inputs {
+                all.extend_from_slice(values);
+            }
+            matmul.set_inputs(index, &all);
+            for (tiled_batch, kernel) in [(false, "generic"), (true, "runs of one row")] {
+                if tiled_batch && !whole_rows {
+                    continue;
+                }
+                matmul.poison_batch_outputs()?;
+                let started = Instant::now();
+                matmul.multiply_batch_with(&[index as u32], dtype, tiled_batch)?;
+                report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
+                for (at, want) in alone.iter().enumerate() {
+                    let got = matmul.batch_outputs(at, 0, rows);
+                    if !same_bits(want, got) {
+                        report.products.push(format!(
+                            "{name} as {dtype:?}, the batch's kernel for {kernel}, input {at}"
+                        ));
+                    }
                 }
             }
         }

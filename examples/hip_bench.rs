@@ -7,6 +7,7 @@
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE dense [REPEATS] [LAYERS]
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE moe [REPEATS]
 //! cargo run --release --features hip --example hip_bench -- ARCHIVE waits [dense|moe]
+//! cargo run --release --features hip --example hip_bench -- ARCHIVE batches [dense|moe] [INPUTS]
 //! ```
 //!
 //! `dense` takes every page tensor of a text model's layers, what one token reads of a
@@ -32,7 +33,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: hip_bench ARCHIVE check [SAMPLE] | profile [dense|moe] | dense [REPEATS] [LAYERS] | moe [REPEATS] | waits [dense|moe]"
+            "usage: hip_bench ARCHIVE check [SAMPLE] | profile [dense|moe] | dense [REPEATS] [LAYERS] | moe [REPEATS] | waits [dense|moe] | batches [dense|moe] [INPUTS]"
         );
         std::process::exit(2);
     }
@@ -93,6 +94,12 @@ fn main() {
             let kind = args.get(3).map_or("dense", String::as_str);
             let rate = probe(&mut matmul, &set);
             waits(&mut matmul, &set, kind, rate, OutDtype::BFloat16);
+        }
+        "batches" => {
+            // What a pass costs for several inputs at once.
+            let kind = args.get(3).map_or("dense", String::as_str);
+            let only = args.get(4).and_then(|n| n.parse::<usize>().ok());
+            batches(&mut matmul, &set, kind, only);
         }
         "dense" | "moe" => {
             let (repeats, limit) = match args.get(4).and_then(|n| n.parse::<u32>().ok()) {
@@ -494,8 +501,101 @@ fn waits(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64, dtype: OutDt
     }
 }
 
-/// Times `repeats` passes of the token's tensors, all in the fewest launches and then one
-/// launch a layer, and prints the median.
+/// What a pass of the token's tensors costs for several inputs at once: a layer's tensors in
+/// one launch each, first for one input through the kernels for one and through those for a
+/// batch, then for more and more inputs together. The more share a launch, the less of an
+/// input's time is the weights, which are read once whatever the count; what is left is the
+/// products' arithmetic. The medians of five passes after a warm-up; a count whose pass is
+/// projected over [CHUNK_SECONDS] a layer is not launched, and one that runs over
+/// [ABORT_SECONDS] stops the run. With `only`, that count of inputs alone is measured.
+fn batches(matmul: &mut Matmul, set: &PageSet, kind: &str, only: Option<usize>) {
+    let indices = token_indices(set, kind, u32::MAX);
+    let mut groups: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+    for &i in &indices {
+        groups
+            .entry(layer_of(&set.tensors[i as usize].name))
+            .or_default()
+            .push(i);
+    }
+    let layers: Vec<Vec<u32>> = groups.into_values().collect();
+    let elements: u64 = indices
+        .iter()
+        .map(|&i| set.tensors[i as usize].numel())
+        .sum();
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.total_cmp(b));
+        values[values.len() / 2]
+    };
+    let single = |matmul: &mut Matmul| {
+        let started = std::time::Instant::now();
+        for layer in &layers {
+            matmul.multiply(layer, OutDtype::Float32).expect("the pass");
+        }
+        started.elapsed().as_secs_f64()
+    };
+    let batched = |matmul: &mut Matmul| {
+        let started = std::time::Instant::now();
+        let mut slowest = 0.0f64;
+        for layer in &layers {
+            let one = std::time::Instant::now();
+            matmul
+                .multiply_batch(layer, OutDtype::Float32)
+                .expect("the pass");
+            slowest = slowest.max(one.elapsed().as_secs_f64());
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(
+            slowest < ABORT_SECONDS,
+            "a layer's launch ran {slowest:.2} s, over the {ABORT_SECONDS} s limit; stopping"
+        );
+        seconds
+    };
+    for _ in 0..2 {
+        single(matmul);
+    }
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        times.push(single(matmul));
+    }
+    let one = median(&mut times);
+    println!(
+        "{kind}: one input through the kernels for one, {:.3} ms a pass over {} layers, {elements} weights read",
+        one * 1e3,
+        layers.len()
+    );
+    let mut an_input = 0.0;
+    for batch in [1usize, 2, 4, 8, 16, 32, 64, 128, 256] {
+        if only.is_some_and(|n| n != batch) {
+            continue;
+        }
+        if an_input > 0.0 && an_input * batch as f64 / layers.len() as f64 > CHUNK_SECONDS {
+            println!(
+                "  {batch} inputs: {:.3} s a layer projected, over the {CHUNK_SECONDS} s a launch may take; not launched",
+                an_input * batch as f64 / layers.len() as f64
+            );
+            break;
+        }
+        for &i in &indices {
+            let cols = set.tensors[i as usize].cols() as usize;
+            matmul.set_inputs(i as usize, &vec![0.5; batch * cols]);
+        }
+        batched(matmul);
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            times.push(batched(matmul));
+        }
+        let seconds = median(&mut times);
+        an_input = seconds / batch as f64;
+        println!(
+            "  {batch:>3} inputs at once: {:.3} ms a pass, {:7.3} ms an input, {:.2} of the pass for one per input; {:.3} T multiplies a second",
+            seconds * 1e3,
+            an_input * 1e3,
+            an_input / one,
+            elements as f64 * batch as f64 / seconds / 1e12
+        );
+    }
+}
+
 fn bench(
     matmul: &mut Matmul,
     set: &PageSet,

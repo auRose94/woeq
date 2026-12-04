@@ -36,6 +36,11 @@
 //! their own slot of a ring, and [Matmul::wait] waits for them together, which is worth about
 //! 20 µs a layer over waiting after each.
 //!
+//! Several inputs at once, a batch, go through kernels of their own: [Matmul::set_inputs]
+//! writes every tensor's inputs for it and [Matmul::multiply_batch] gives every input the
+//! same bits as that input's product alone. A page's table and a thread's decoded weights
+//! serve them all, so the weights are read once whatever the count.
+//!
 //! Nothing here limits how long a launch runs. On a GPU that also drives a display, a
 //! kernel that outruns the driver's hang limit resets the graphics stack; the guard to
 //! take is in `examples/hip_bench.rs`, which measures the kernel on small tensors first and

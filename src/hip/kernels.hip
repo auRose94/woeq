@@ -12,6 +12,9 @@
 // before its product, they held every thread in a chain of waits.
 // For runs of rows that fill whole pages a third kernel takes eight runs at a time, pages of
 // 3 to 6 bits, so the input vector, which every row read again, is read once for the eight.
+// For several inputs at once, a prompt's tokens, two more kernels give every input the same
+// bits as the product of that input alone, and share the work between the inputs: a page's
+// table serves them all, and a thread decodes its eight coordinates once for every input.
 // All buffers are device pointers; on an APU they are usually mapped host memory.
 
 #include <hip/hip_runtime.h>
@@ -30,6 +33,9 @@ constexpr int PER_THREAD = 8;
 constexpr int GROUP = 8;                      // threads that build one page's table, one a knot
 constexpr int CHUNK_PAGES = THREADS / GROUP;  // the pages whose tables a block builds at once
 constexpr int TILE_RUNS = 8;                  // the runs a block of the tiled kernel takes
+constexpr int COLUMNS = 8;                    // the inputs a thread of the kernels for a batch keeps sums for
+constexpr int ROWS = TILE_RUNS;               // the runs a thread takes in the batch's kernel for runs of rows
+constexpr int BATCH_THREADS = THREADS * TILE_RUNS / ROWS;
 
 struct Curve {
     int knots;
@@ -310,6 +316,144 @@ __global__ void __launch_bounds__(THREADS) wq_rows(const Job* __restrict__ jobs,
         float total = 0.0f;
         for (int w = 0; w < THREADS / warpSize; ++w) total += partial[w];
         job.y[row] = total;
+    }
+}
+
+// The row's part of one page for every input of the batch, its table ready in shared memory:
+// the eight weights a thread's coordinates give once, then their products with each input's
+// eight values, added in the generic kernel's order into that input's sum. An input's eight
+// values are read as two words of four when they line up, which the host's buffers make so
+// wherever the tensor's columns are a multiple of four; a row's last values may be read past
+// its end, and the buffers keep sixteen spare bytes there, which are never multiplied.
+template <int COLUMNS>
+__device__ __forceinline__ void multiply_page_batch(const Job& job, const float* table,
+                                                    const unsigned char* packed, long long page,
+                                                    long long in_page, long long take, long long done,
+                                                    int tid, int m0, int count, float (&acc)[COLUMNS]) {
+    bool quick = (job.cols % PER_THREAD) == 0 && whole_groups(job.page_size);
+    for (long long e = in_page + (long long)tid * PER_THREAD; e < in_page + take;
+         e += (long long)THREADS * PER_THREAD) {
+        int n = (int)min((long long)PER_THREAD, in_page + take - e);
+        float t[PER_THREAD] = {};
+        if (quick && job.bits == 4) {
+            unsigned int u = *reinterpret_cast<const unsigned int*>(packed + e / 2);
+            for (int j = 0; j < n; ++j) t[j] = table[(u >> (4 * j)) & 15u];
+        } else if (quick && job.bits == 6) {
+            const unsigned short* s = reinterpret_cast<const unsigned short*>(packed + e * 6 / 8);
+            unsigned long long v =
+                (unsigned long long)s[0] | ((unsigned long long)s[1] << 16) | ((unsigned long long)s[2] << 32);
+            for (int j = 0; j < n; ++j) t[j] = table[(v >> (6 * j)) & 63ull];
+        } else {
+            for (int j = 0; j < n; ++j) t[j] = table[coordinate(job, page * job.page_size + e + j)];
+        }
+        // The tile's inputs, their eight values each, loaded before any product. The tile's
+        // last input stands for the spare columns of a short tile: their sums are made and
+        // never written, and the loops stay ones the compiler unrolls whole.
+        long long at = done + (e - in_page);
+        bool words = (at & 3) == 0 && (job.cols & 3) == 0;
+        int last = count - 1;
+        float v[COLUMNS][PER_THREAD];
+#pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) {
+            const float* xv = job.x + (long long)(m0 + min(c, last)) * job.cols + at;
+            if (words) {
+                const float4* x4 = reinterpret_cast<const float4*>(xv);
+                float4 a = x4[0];
+                float4 b = x4[1];
+                v[c][0] = a.x;
+                v[c][1] = a.y;
+                v[c][2] = a.z;
+                v[c][3] = a.w;
+                v[c][4] = b.x;
+                v[c][5] = b.y;
+                v[c][6] = b.z;
+                v[c][7] = b.w;
+            } else {
+#pragma unroll
+                for (int j = 0; j < PER_THREAD; ++j) v[c][j] = j < n ? xv[j] : 0.0f;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < COLUMNS; ++c)
+#pragma unroll
+            for (int j = 0; j < PER_THREAD; ++j)
+                if (j < n) acc[c] += t[j] * v[c][j];
+    }
+}
+
+// y = W x for `columns` inputs of each tensor at once, whatever its pages: the generic kernel's
+// row, walked once more for every tile of COLUMNS inputs. `x` holds the inputs end to end and
+// `y` the outputs, an input's `stride` values apart. Every input's sum is the generic kernel's
+// thread by thread and wave by wave, so an input's product is the same bits as alone.
+template <int COLUMNS>
+__global__ void __launch_bounds__(THREADS) wq_rows_batch(const Job* __restrict__ jobs,
+                                                         const long long* __restrict__ prefix, int njobs,
+                                                         int columns, long long stride) {
+    long long index = (long long)blockIdx.x;
+    int lo = 0;
+    int hi = njobs - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (prefix[mid] <= index)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    const Job job = jobs[lo];
+    const Curve curve = *job.curve;
+    long long row = index - prefix[lo];
+    long long page_size = job.page_size;
+    int tid = threadIdx.x;
+    float acc[COLUMNS];
+
+    __shared__ float yv[MAX_KNOTS];
+    __shared__ float m[MAX_KNOTS];
+    __shared__ float delta[MAX_KNOTS];
+    __shared__ float table[MAX_LEVELS];
+    __shared__ float partial[COLUMNS][THREADS / 32];
+    __shared__ float gaps[MAX_KNOTS];
+    __shared__ float w1[MAX_KNOTS];
+    __shared__ float w2[MAX_KNOTS];
+
+    LevelBasis level = read_curve(curve, tid, gaps, w1, w2);
+    __syncthreads();
+
+    for (int m0 = 0; m0 < columns; m0 += COLUMNS) {
+        int count = min(COLUMNS, columns - m0);
+#pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) acc[c] = 0.0f;
+        long long page = row * job.cols / page_size;
+        long long in_page = row * job.cols - page * page_size;
+        long long done = 0;
+        while (done < job.cols) {
+            long long take = min(page_size - in_page, job.cols - done);
+            const unsigned char* packed = job.packed + (page * page_size * job.bits) / 8;
+            if (tid < curve.knots) yv[tid] = knot_value(job.knots, page, curve.knots, tid);
+            __syncthreads();
+            build_table(job, curve, level, gaps, w1, w2, yv, m, delta, table, tid);
+            multiply_page_batch<COLUMNS>(job, table, packed, page, in_page, take, done, tid, m0, count, acc);
+            done += take;
+            page += 1;
+            in_page = 0;
+            __syncthreads();  // the next page overwrites the table
+        }
+        // Each input's sums reduced as the generic kernel reduces its one.
+#pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) {
+            if (c < count) {
+                float wave = wave_sum(acc[c]);
+                if ((tid & (warpSize - 1)) == 0) partial[c][tid / warpSize] = wave;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+#pragma unroll
+            for (int c = 0; c < COLUMNS; ++c) {
+                if (c < count) job.y[(long long)(m0 + c) * stride + row] = partial[c][0] + partial[c][1];
+            }
+        }
+        // The next tile overwrites the partial sums after a barrier every thread has passed
+        // once thread 0, which reads them, has come to the first page's.
     }
 }
 
@@ -849,6 +993,274 @@ static int launch_tiles(const Job* jobs, const long long* prefix, int njobs, dim
     }
 }
 
+// y = W x for `columns` inputs of each tensor at once, for the runs the kernel above takes: a
+// row, when the rows are whole pages, or two that fill whole pages, a row of an odd number of
+// pages and a half and the one after it. A block takes its TILE_RUNS runs and walks their
+// pages together, and the sixty-four threads build the tables as in that kernel. The products
+// differ: a thread keeps a sum for every run and every one of COLUMNS inputs, sixty-four, and
+// they are the sums of the row each run is on. It reads each input's eight columns of a page
+// once, before the tables, so that they are in flight while the tables are built, and decodes
+// a run's eight coordinates once for every input, a run at a time. A thread adds an input's
+// products in that kernel's order over its elements, and an input's sums are reduced wave by
+// wave as there, so an input's product is the same bits as alone. On the page two rows of a
+// run share, the first row's sums go out and the same sixty-four then serve the second row,
+// which begins there in the second half's slots, taken by the first half of the block as in
+// that kernel. With more than COLUMNS inputs the block walks the pages once more a tile of
+// them. `x` holds the inputs end to end and `y` the outputs, an input's `stride` values apart.
+template <int BITS, int STEP>
+__global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __restrict__ jobs,
+                                                                const long long* __restrict__ prefix,
+                                                                int njobs, int columns, long long stride) {
+    constexpr int LEVELS = 1 << BITS;
+    constexpr int SHARE = LEVELS / GROUP;  // the levels a thread builds of a page
+    constexpr int WORDS = BITS > 4 ? 2 : 1;  // the words a thread's eight coordinates take
+    static_assert(GROUP * SHARE == LEVELS, "eight threads share a page's levels");
+    static_assert(STEP == 1 || STEP == 2, "a run is a row, or two rows that fill whole pages");
+    long long index = (long long)blockIdx.x;
+    int lo = 0;
+    int hi = njobs - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (prefix[mid] <= index)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    const Job job = jobs[lo];
+    const Curve curve = *job.curve;
+    constexpr long long PAGE = THREADS * PER_THREAD;
+    constexpr long long PAGE_BYTES = PAGE * BITS / 8;
+    // The pages a run fills; and for a run of two rows, the one where the first row ends and
+    // the second starts: a row is that many pages and half of one.
+    const long long pages = STEP * job.cols / PAGE;
+    const long long half = job.cols / PAGE;
+    long long first = (index - prefix[lo]) * TILE_RUNS;
+    int runs = (int)min((long long)TILE_RUNS, job.numel / job.cols / STEP - first);
+    int tid = threadIdx.x;
+    int group = tid / GROUP;
+    int knot = tid % GROUP;
+    float acc[TILE_RUNS][COLUMNS];
+    float gap = knot < GROUP - 1 ? curve.gaps[knot] : 0.0f;
+    float weight1 = 0.0f;
+    float weight2 = 0.0f;
+    if (knot > 0 && knot < GROUP - 1) {
+        weight1 = curve.w1[knot - 1];
+        weight2 = curve.w2[knot - 1];
+    }
+    LevelConstants<SHARE> share = read_level_constants<SHARE>(curve, knot);
+
+    // This thread's coordinates in every run's page, and the knot values of its pages.
+    unsigned run_bytes = (unsigned)(pages * PAGE_BYTES);
+    const unsigned char* packed = job.packed + first * run_bytes + tid * BITS;
+    const float4* x4 = reinterpret_cast<const float4*>(job.x);
+    const unsigned short* knots = job.knots + (first + group) * pages * GROUP;
+    const long long stride4 = job.cols / 4;
+
+    __shared__ float tables[2][TILE_RUNS][LEVELS];
+    __shared__ float partial[TILE_RUNS][COLUMNS][2];
+    __shared__ float seen_y[CHUNK_PAGES][GROUP];
+    __shared__ float seen_m[CHUNK_PAGES][GROUP];
+    // The coordinates of the page two rows share, each thread's for the thread 32 over.
+    __shared__ unsigned int exchanged[STEP == 2 ? WORDS : 1][STEP == 2 ? TILE_RUNS : 1][THREADS];
+
+    auto table_of = [&](float y, float* out) {
+        float m = knot_slope(y, knot, gap, weight1, weight2);
+        seen_y[group][knot] = y;
+        seen_m[group][knot] = m;
+#pragma unroll
+        for (int q = 0; q < SHARE; ++q) {
+            int i = share.interval[q];
+            float value = ((share.basis[q][0] * seen_y[group][i] + share.basis[q][1] * seen_m[group][i]) +
+                           share.basis[q][2] * seen_y[group][i + 1]) +
+                          share.basis[q][3] * seen_m[group][i + 1];
+            out[SHARE * knot + q] = round_level(value, job.round_mode);
+        }
+    };
+    // One thread's eight packed coordinates of a page, in each of the runs.
+    auto issue = [&](long long page, unsigned int (&low)[TILE_RUNS], unsigned int (&high)[TILE_RUNS]) {
+        const unsigned char* coordinates = packed + page * PAGE_BYTES;
+#pragma unroll
+        for (int r = 0; r < TILE_RUNS; ++r) {
+            if (r < runs) {
+                const unsigned char* c = coordinates + r * run_bytes;
+                low[r] = coordinates_low<BITS>(c);
+                if constexpr (BITS > 4) high[r] = coordinates_high<BITS>(c + 4);
+            }
+        }
+    };
+    auto knot_at = [&](long long page) {
+        return page < pages && group < runs
+                   ? __half2float(*reinterpret_cast<const __half*>(&knots[page * GROUP + knot]))
+                   : 0.0f;
+    };
+    // The tile's inputs whose columns start at `at` of a row: this thread's eight columns,
+    // loaded before any product. The last input stands for the spare columns of a short tile:
+    // their sums are made and never written, and the loops stay ones the compiler unrolls whole.
+    auto load = [&](long long at, int m0, int count, float (&v)[COLUMNS][PER_THREAD]) {
+        int last = count - 1;
+        const float4* column = x4 + at / 4;
+#pragma unroll
+        for (int c = 0; c < COLUMNS; ++c) {
+            float4 a = column[(long long)(m0 + min(c, last)) * stride4];
+            float4 b = column[(long long)(m0 + min(c, last)) * stride4 + 1];
+            v[c][0] = a.x;
+            v[c][1] = a.y;
+            v[c][2] = a.z;
+            v[c][3] = a.w;
+            v[c][4] = b.x;
+            v[c][5] = b.y;
+            v[c][6] = b.z;
+            v[c][7] = b.w;
+        }
+    };
+    // The products of the thread's runs with the inputs in `v`, a run at a time: a run's eight
+    // weights once, then their products with every input's values, added in the kernel above's
+    // order. The weights are the thread's own coordinates', or on the page two rows share,
+    // for the second row, the thread 32 over's, which hold that row's start.
+    auto products = [&](const float (&table)[TILE_RUNS][LEVELS], const unsigned int (&low)[TILE_RUNS],
+                        const unsigned int (&high)[TILE_RUNS], const float (&v)[COLUMNS][PER_THREAD],
+                        bool second_row) {
+#pragma unroll
+        for (int r = 0; r < TILE_RUNS; ++r) {
+            if (r < runs) {
+                unsigned int cl = low[r];
+                unsigned int ch = high[r];
+                if (second_row) {
+                    cl = exchanged[0][r][tid + THREADS / 2];
+                    if constexpr (BITS > 4) ch = exchanged[1][r][tid + THREADS / 2];
+                }
+                float t[PER_THREAD];
+#pragma unroll
+                for (int j = 0; j < PER_THREAD; ++j)
+                    t[j] = table[r][coordinate_bits<BITS>(cl, ch, j)];
+#pragma unroll
+                for (int c = 0; c < COLUMNS; ++c)
+#pragma unroll
+                    for (int j = 0; j < PER_THREAD; ++j) acc[r][c] += t[j] * v[c][j];
+            }
+        }
+    };
+    // The sums of the runs' row `row`, reduced as the kernel above reduces its one, the two
+    // waves being the two halves of the block, and written for each input of the tile.
+    auto flush = [&](int row, int m0, int count) {
+#pragma unroll
+        for (int r = 0; r < TILE_RUNS; ++r) {
+            if (r < runs) {
+#pragma unroll
+                for (int c = 0; c < COLUMNS; ++c) {
+                    if (c < count) {
+                        float wave = wave_sum(acc[r][c]);
+                        if ((tid & (warpSize - 1)) == 0) partial[r][c][tid / warpSize] = wave;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < runs) {
+#pragma unroll
+            for (int c = 0; c < COLUMNS; ++c) {
+                if (c < count) {
+                    job.y[(long long)(m0 + c) * stride + (first + tid) * STEP + row] =
+                        partial[tid][c][0] + partial[tid][c][1];
+                }
+            }
+        }
+    };
+    // One page: the inputs loaded first, then the block's tables, with the inputs in flight,
+    // then the products for the rows the thread's own slots serve on it, while the next page's
+    // knot value and coordinates are issued. Returns that knot value.
+    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], float y,
+                       unsigned int (&low)[TILE_RUNS], unsigned int (&high)[TILE_RUNS],
+                       unsigned int (&low_next)[TILE_RUNS], unsigned int (&high_next)[TILE_RUNS],
+                       int m0, int count, float (&v)[COLUMNS][PER_THREAD]) {
+        // The column of the thread's first element on the page, in the row its own slots
+        // serve: a run of two rows turns back half a page after the page the rows share, and
+        // on that page only the first half of the block holds the first row's elements.
+        const long long at =
+            STEP == 2 && page > half ? (page - half) * PAGE - PAGE / 2 + tid * PER_THREAD
+                                    : page * PAGE + tid * PER_THREAD;
+        bool own = STEP == 1 || page != half || tid < THREADS / 2;
+        if (own) load(at, m0, count, v);
+        if constexpr (STEP == 2) {
+            // The second row's start lies in the second half's slots, which the first half's
+            // threads multiply: every thread's coordinates are kept for the thread 32 over.
+            if (page == half) {
+#pragma unroll
+                for (int r = 0; r < TILE_RUNS; ++r) {
+                    if (r < runs) {
+                        exchanged[0][r][tid] = low[r];
+                        if constexpr (BITS > 4) exchanged[1][r][tid] = high[r];
+                    }
+                }
+            }
+        }
+        table_of(y, table[group]);
+        __syncthreads();
+        float y_next = knot_at(page + 1);
+        if (page + 1 < pages) issue(page + 1, low_next, high_next);
+        if (own) products(table, low, high, v, false);
+        if constexpr (STEP == 2) {
+            // The first row of every run is whole with this page: its sums go out, and the
+            // same sixty-four begin the second row's, with that row's first columns in place
+            // of the inputs just used.
+            if (page == half) {
+                flush(0, m0, count);
+#pragma unroll
+                for (int r = 0; r < TILE_RUNS; ++r)
+#pragma unroll
+                    for (int c = 0; c < COLUMNS; ++c) acc[r][c] = 0.0f;
+                if (tid < THREADS / 2) {
+                    load(tid * PER_THREAD, m0, count, v);
+                    products(table, low, high, v, true);
+                }
+            }
+        }
+        return y_next;
+    };
+
+    float v[COLUMNS][PER_THREAD];
+    unsigned int low[2][TILE_RUNS];
+    unsigned int high[2][TILE_RUNS];
+    for (int m0 = 0; m0 < columns; m0 += COLUMNS) {
+        int count = min(COLUMNS, columns - m0);
+#pragma unroll
+        for (int r = 0; r < TILE_RUNS; ++r)
+#pragma unroll
+            for (int c = 0; c < COLUMNS; ++c) acc[r][c] = 0.0f;
+        issue(0, low[0], high[0]);
+        float y = knot_at(0);
+
+        for (long long page = 0; page + 1 < pages; page += 2) {
+            float y_next = page_of(page, tables[0], y, low[0], high[0], low[1], high[1], m0, count, v);
+            y = page_of(page + 1, tables[1], y_next, low[1], high[1], low[0], high[0], m0, count, v);
+        }
+        if (pages & 1) {
+            page_of(pages - 1, tables[0], y, low[0], high[0], low[1], high[1], m0, count, v);
+        }
+
+        flush(STEP - 1, m0, count);
+        // A tile of more inputs then walks the pages again from the first. That is in order:
+        // every thread has passed the barrier above, past the last page's tables and sums.
+    }
+}
+
+// Launches the batch's kernel for runs of the jobs' length. 0, or an error when there is no
+// such kernel.
+template <int BITS>
+static int launch_tiles_batch(const Job* jobs, const long long* prefix, int njobs, dim3 grid,
+                              int columns, long long stride) {
+    switch (jobs[0].row_step) {
+        case 1:
+            wq_tiles_batch<BITS, 1><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+            return 0;
+        case 2:
+            wq_tiles_batch<BITS, 2><<<grid, dim3(BATCH_THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+            return 0;
+        default:
+            return (int)hipErrorInvalidValue;
+    }
+}
+
 extern "C" {
 
 int wq_init(char* name, int capacity, int* compute_units, int* wave_size) {
@@ -944,6 +1356,44 @@ int wq_run(const Job* jobs, const long long* prefix, int njobs, long long blocks
             break;
         default:
             wq_rows<<<grid, block, 0, 0>>>(jobs, prefix, njobs);
+    }
+    return (int)hipGetLastError();
+}
+
+// The product for `columns` inputs of each tensor at once, as the jobs at `jobs` say. Mode 4
+// is the generic kernel for a batch, one block a row over `blocks` rows; mode 5 the kernel for
+// runs of rows on pages of 3 to 6 bits, one block a run of TILE_RUNS runs over `blocks` runs
+// of TILE_RUNS. Each job's inputs end to end at `x` and its outputs at `y`, an input's
+// `stride` values apart; `prefix` holds the block count before each job. The host sees that
+// every job of the second is of one width of page and of one length of run.
+int wq_run_batch(const Job* jobs, const long long* prefix, int njobs, long long blocks, int mode,
+                 int columns, long long stride) {
+    if (blocks <= 0) return 0;
+    dim3 grid((unsigned int)blocks);
+    if (mode == 4) {
+        wq_rows_batch<COLUMNS><<<grid, dim3(THREADS), 0, 0>>>(jobs, prefix, njobs, columns, stride);
+    } else if (mode == 5) {
+        // Every job of the launch is of one width, which the host makes sure of.
+        int code;
+        switch (jobs[0].bits) {
+            case 3:
+                code = launch_tiles_batch<3>(jobs, prefix, njobs, grid, columns, stride);
+                break;
+            case 4:
+                code = launch_tiles_batch<4>(jobs, prefix, njobs, grid, columns, stride);
+                break;
+            case 5:
+                code = launch_tiles_batch<5>(jobs, prefix, njobs, grid, columns, stride);
+                break;
+            case 6:
+                code = launch_tiles_batch<6>(jobs, prefix, njobs, grid, columns, stride);
+                break;
+            default:
+                return (int)hipErrorInvalidValue;
+        }
+        if (code != 0) return code;
+    } else {
+        return (int)hipErrorInvalidValue;
     }
     return (int)hipGetLastError();
 }

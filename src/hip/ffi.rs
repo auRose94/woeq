@@ -14,6 +14,11 @@ pub(crate) const PUBLISHED: i32 = 2;
 /// The product for runs of rows that fill whole pages: one block a run of runs, over the
 /// jobs' runs of runs.
 pub(crate) const TILES: i32 = 3;
+/// The generic product for a batch of inputs: one block a row, over the jobs' rows.
+pub(crate) const ROWS_BATCH: i32 = 4;
+/// The product of a batch for runs of one row that fill whole pages: one block a run of runs,
+/// over the jobs' runs of runs.
+pub(crate) const TILES_BATCH: i32 = 5;
 
 /// What every page of a tensor shares about its curve, as the kernels read it.
 #[repr(C)]
@@ -74,6 +79,17 @@ unsafe extern "C" {
         njobs: i32,
         blocks: i64,
         mode: i32,
+    ) -> i32;
+    /// The product for `columns` inputs of every job at once, mode 4 or 5; each job's outputs
+    /// lie an input's `stride` values apart.
+    pub(crate) fn wq_run_batch(
+        jobs: *const Job,
+        prefix: *const i64,
+        njobs: i32,
+        blocks: i64,
+        mode: i32,
+        columns: i32,
+        stride: i64,
     ) -> i32;
     pub(crate) fn wq_table(jobs: *const Job, page: i64, out: *mut f32) -> i32;
     pub(crate) fn wq_sync() -> i32;

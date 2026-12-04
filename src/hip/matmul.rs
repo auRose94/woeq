@@ -12,7 +12,7 @@ use crate::pages::{PageSet, PageTensor};
 use crate::spline::PageCurve;
 
 use super::device::{DeviceMemory, MappedArchive, Shared};
-use super::ffi::{self, Curve, Job, PAGES, PUBLISHED, ROWS, TILES};
+use super::ffi::{self, Curve, Job, PAGES, PUBLISHED, ROWS, ROWS_BATCH, TILES, TILES_BATCH};
 use super::{MAX_KNOTS, MAX_LEVELS, TILE_RUNS};
 
 /// One tensor's place in the buffers.
@@ -22,6 +22,9 @@ struct Placed {
     /// Offsets into the inputs and the outputs, in floats.
     input: i64,
     output: i64,
+    /// Where its inputs of a batch start, in floats for each input: the padded columns of the
+    /// tensors before it.
+    unit: i64,
     numel: i64,
     cols: i64,
     rows: i64,
@@ -98,6 +101,10 @@ pub struct Latency {
 /// in host memory the device reaches in place.
 /// The levels are the CPU decoder's bits; each thread adds its products in a fixed order,
 /// so an output is the same bits for the same input.
+///
+/// For several inputs at once, a batch, there are [Matmul::set_inputs] and
+/// [Matmul::multiply_batch]: every input's product is the same bits as that input's product
+/// alone, and a page's table and a thread's decoded weights serve them all.
 pub struct Matmul<'a> {
     set: &'a PageSet,
     placed: Vec<Placed>,
@@ -105,6 +112,18 @@ pub struct Matmul<'a> {
     /// In host memory too, where the kernels write it: the host reads an output where it
     /// lies, with no copy.
     outputs: Shared,
+    /// The inputs of the last batch, each tensor's at its unit times the batch, and the
+    /// outputs of its last launch, of `batch_inputs_floats` and `batch_outputs_floats`.
+    batch_inputs: Shared,
+    batch_outputs: Shared,
+    batch_inputs_floats: usize,
+    batch_outputs_floats: usize,
+    /// The inputs a batch holds, 0 before any, and the batch each tensor's inputs were set
+    /// for, 0 when none that hold.
+    batch: usize,
+    set_for: Vec<usize>,
+    /// The values from one input's outputs of the last batch's launch to the next's.
+    batch_stride: usize,
     /// The dense decode's buffer, of `dense_bytes`.
     dense: DeviceMemory,
     dense_bytes: usize,
@@ -157,13 +176,14 @@ impl<'a> Matmul<'a> {
         }
         let base = unsafe { archive.base().add(payload_start as usize) };
         let mut placed = Vec::with_capacity(set.tensors.len());
-        let (mut input, mut output) = (0i64, 0i64);
+        let (mut input, mut output, mut unit) = (0i64, 0i64, 0i64);
         for tensor in &set.tensors {
             placed.push(Placed {
                 packed: unsafe { base.add(tensor.packed_idx.offset as usize) },
                 knots: unsafe { base.add(tensor.y_knots.offset as usize) }.cast::<u16>(),
                 input,
                 output,
+                unit,
                 numel: tensor.numel() as i64,
                 cols: tensor.cols() as i64,
                 rows: tensor.rows() as i64,
@@ -174,6 +194,7 @@ impl<'a> Matmul<'a> {
             });
             // Every input starts on sixteen bytes, for the published kernel's vector loads.
             input += tensor.cols().div_ceil(4) as i64 * 4;
+            unit += tensor.cols().div_ceil(4) as i64 * 4;
             output += tensor.rows() as i64;
         }
 
@@ -258,6 +279,13 @@ impl<'a> Matmul<'a> {
                 output as usize * size_of::<f32>() + 64,
                 "allocating the outputs",
             )?,
+            batch_inputs: Shared::new(64, "allocating the inputs of a batch")?,
+            batch_outputs: Shared::new(64, "allocating the outputs of a batch")?,
+            batch_inputs_floats: 0,
+            batch_outputs_floats: 0,
+            batch: 0,
+            set_for: vec![0; tensors],
+            batch_stride: 0,
             dense: DeviceMemory::new(64, "allocating the decode's buffer")?,
             dense_bytes: 64,
             table_at,
@@ -312,6 +340,285 @@ impl<'a> Matmul<'a> {
                 .expect("waiting for the launches that read the inputs");
         }
         self.inputs.f32s(at + cols)[at..].copy_from_slice(values);
+    }
+
+    /// The inputs a batch holds: what [Matmul::set_inputs] last set, 0 before any.
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
+    /// Writes the inputs of tensor `index` for a batch: whole inputs end to end, each one
+    /// value for each of the tensor's columns, and their count is the batch.
+    ///
+    /// Every tensor's inputs of a batch lie in one buffer: those set for another batch are
+    /// left behind, and [Matmul::launch_batch] refuses a tensor whose inputs do not hold.
+    /// Waits first for launches made and not waited for. Panics when there is no such tensor
+    /// or the values do not number whole inputs.
+    pub fn set_inputs(&mut self, index: usize, values: &[f32]) {
+        let (cols, unit) = (
+            self.placed[index].cols as usize,
+            self.placed[index].unit as usize,
+        );
+        assert!(
+            cols > 0 && values.len().is_multiple_of(cols),
+            "{cols} values make an input of tensor {index}, not a whole number of {} of them",
+            values.len()
+        );
+        let batch = values.len() / cols;
+        assert!(batch > 0, "a batch holds at least one input");
+        if self.queued > 0 {
+            self.wait()
+                .expect("waiting for the launches that read the inputs");
+        }
+        if batch != self.batch {
+            // The buffer is laid out anew: no tensor's inputs hold where they were put.
+            self.set_for.fill(0);
+            self.batch = batch;
+        }
+        let floats = self.units() * batch;
+        if self.batch_inputs_floats < floats {
+            self.batch_inputs = Shared::new(
+                floats * size_of::<f32>() + 64,
+                "allocating the inputs of a batch",
+            )
+            .expect("the inputs of a batch");
+            self.batch_inputs_floats = floats;
+        }
+        let at = unit * batch;
+        self.batch_inputs
+            .f32s_at(at, values.len())
+            .copy_from_slice(values);
+        self.set_for[index] = batch;
+    }
+
+    /// The columns of all the tensors, each tensor's rounded up to four: an input of a batch
+    /// for each.
+    fn units(&self) -> usize {
+        self.placed
+            .last()
+            .map_or(0, |last| (last.unit + (last.cols + 3) / 4 * 4) as usize)
+    }
+
+    /// [Matmul::multiply] for the batch whose inputs [Matmul::set_inputs] set: `y = W x` for
+    /// each tensor of `indices` and each input of the batch. Every input's product is the same
+    /// bits as that input's product alone, read with [Matmul::batch_outputs] where the kernels
+    /// wrote it. Returns the seconds the launch and the wait took.
+    ///
+    /// Two kernels take the tensors, the batch's own: the generic one, one block a row, and
+    /// the one for runs of rows, which takes a width of page and a length of run at a time.
+    /// The published pages go to the generic one, which takes any pages.
+    ///
+    /// The inputs and the outputs of a batch are one buffer's: this waits first for the
+    /// launches made before it, which read the inputs or wrote the outputs, and
+    /// [Matmul::set_inputs] waits for it.
+    pub fn multiply_batch(&mut self, indices: &[u32], dtype: OutDtype) -> Result<f64> {
+        let started = Instant::now();
+        self.launch_batch(indices, dtype)?;
+        self.wait()?;
+        Ok(started.elapsed().as_secs_f64())
+    }
+
+    /// [Matmul::multiply_batch] with one kernel for all of `indices`: the check, which
+    /// compares the kernels, gives each its own tensors.
+    pub(crate) fn multiply_batch_with(
+        &mut self,
+        indices: &[u32],
+        dtype: OutDtype,
+        tiled: bool,
+    ) -> Result<()> {
+        self.batch_stride = indices
+            .iter()
+            .map(|&i| self.placed[i as usize].rows as usize)
+            .sum();
+        self.launch_placed(&self.placed_launch(indices), dtype, tiled)?;
+        self.wait()
+    }
+
+    /// [Matmul::multiply_batch] without the wait. The inputs and the outputs of a batch are
+    /// one buffer's: this waits first for the launches made before it, which read the inputs
+    /// or wrote the outputs, and [Matmul::set_inputs] waits for it. It is an error when a
+    /// tensor of `indices` has no inputs for the batch.
+    pub fn launch_batch(&mut self, indices: &[u32], dtype: OutDtype) -> Result<()> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        self.batch_stride = indices
+            .iter()
+            .map(|&i| self.placed[i as usize].rows as usize)
+            .sum();
+        // Every tensor writes where it lies in the whole launch, whatever its kernel's group.
+        let launch = self.placed_launch(indices);
+        for (tiled, group) in self.batch_groups(indices) {
+            let group: Vec<(u32, usize)> = launch
+                .iter()
+                .copied()
+                .filter(|(t, _)| group.contains(t))
+                .collect();
+            self.launch_placed(&group, dtype, tiled)?;
+        }
+        Ok(())
+    }
+
+    /// Each tensor of `indices` with the place [Matmul::batch_places] gives it.
+    fn placed_launch(&self, indices: &[u32]) -> Vec<(u32, usize)> {
+        indices
+            .iter()
+            .copied()
+            .zip(self.batch_places(indices))
+            .collect()
+    }
+
+    /// The tensors of `indices` by the kernel that takes them in a batch, empty groups left
+    /// out: the generic one with everything the other leaves, then the other's by their width
+    /// of page and length of run.
+    fn batch_groups(&self, indices: &[u32]) -> Vec<(bool, Vec<u32>)> {
+        let of = |predicate: &dyn Fn(u32) -> bool| -> Vec<u32> {
+            indices.iter().copied().filter(|&i| predicate(i)).collect()
+        };
+        let mut groups: Vec<(bool, Vec<u32>)> =
+            vec![(false, of(&|i| !self.takes(Kernel::Tiled, i)))];
+        for bits in TILE_BITS {
+            for step in TILE_STEPS {
+                groups.push((
+                    true,
+                    of(&|i| {
+                        let t = &self.set.tensors[i as usize];
+                        self.takes(Kernel::Tiled, i) && t.bits == bits && t.run_rows() == Some(step)
+                    }),
+                ));
+            }
+        }
+        groups.retain(|(_, group)| !group.is_empty());
+        groups
+    }
+
+    /// The tensors of `launch`, each with its place among an input's outputs, in the next
+    /// slot of the ring, launched with the batch's kernel `tiled` names, and not waited for.
+    /// Every tensor's inputs must hold for the batch.
+    fn launch_placed(
+        &mut self,
+        launch: &[(u32, usize)],
+        dtype: OutDtype,
+        tiled: bool,
+    ) -> Result<()> {
+        if launch.is_empty() {
+            return Ok(());
+        }
+        if tiled {
+            let kind = |i: u32| {
+                let t = &self.set.tensors[i as usize];
+                (t.bits, t.run_rows())
+            };
+            let first = kind(launch[0].0);
+            if launch.iter().any(|&(i, _)| {
+                let t = &self.set.tensors[i as usize];
+                !t.tiled() || kind(i) != first
+            }) {
+                return Err(Error::Gpu(format!(
+                    "launch the batch's kernel for runs of rows over pages of {} bits in runs of {:?}, \
+                     with pages or runs of other kinds",
+                    first.0, first.1
+                )));
+            }
+        }
+        let batch = self.batch;
+        for &(i, _) in launch {
+            if batch == 0 || self.set_for[i as usize] != batch {
+                return Err(Error::Gpu(format!(
+                    "{}: no inputs for a batch of {batch}; set them with set_inputs for the \
+                     batch before the launch",
+                    self.set.tensors[i as usize].name
+                )));
+            }
+        }
+        self.wait()?;
+        let floats = self.batch_stride * batch;
+        if self.batch_outputs_floats < floats {
+            self.batch_outputs = Shared::new(
+                floats * size_of::<f32>() + 64,
+                "allocating the outputs of a batch",
+            )?;
+            self.batch_outputs_floats = floats;
+        }
+        let round_mode = ffi::round_mode(dtype)?;
+        let slot = self.slot()?;
+        let counts = self.place_batch(slot, launch, round_mode, batch);
+        let (prefix, blocks, mode) = if tiled {
+            (&self.tile_prefix, counts.tiles, TILES_BATCH)
+        } else {
+            (&self.row_prefix, counts.rows, ROWS_BATCH)
+        };
+        let (jobs, prefix) = unsafe {
+            (
+                self.jobs.dev.cast::<Job>().add(slot * self.slot_jobs),
+                prefix.dev.cast::<i64>().add(slot * self.slot_prefix),
+            )
+        };
+        ffi::check(
+            unsafe {
+                ffi::wq_run_batch(
+                    jobs,
+                    prefix,
+                    launch.len() as i32,
+                    blocks,
+                    mode,
+                    batch as i32,
+                    self.batch_stride as i64,
+                )
+            },
+            "launching the product of a batch",
+        )
+    }
+
+    /// The jobs of `launch` in slot `slot` of the job buffers for a batch: each reads its
+    /// tensor's inputs of the batch and writes its outputs at its place among an input's, as
+    /// [Matmul::batch_places] says; with the block count before each job for every kernel.
+    fn place_batch(
+        &mut self,
+        slot: usize,
+        launch: &[(u32, usize)],
+        round_mode: i32,
+        batch: usize,
+    ) -> Counts {
+        let jobs = unsafe { self.jobs.host.cast::<Job>().add(slot * self.slot_jobs) };
+        let (inputs, outputs) = (self.batch_inputs.dev, self.batch_outputs.dev);
+        for (i, &(index, place)) in launch.iter().enumerate() {
+            let mut job = self.job(index, round_mode, null_mut());
+            let unit = self.placed[index as usize].unit as usize;
+            job.x = unsafe { inputs.cast::<f32>().add(unit * batch) };
+            job.y = unsafe { outputs.cast::<f32>().add(place) };
+            unsafe { write(jobs.add(i), job) };
+        }
+        let (pages, rows, tiles) = {
+            // The three count buffers side by side, borrowed one field at a time.
+            let (at, len) = (slot * self.slot_prefix, launch.len() + 1);
+            let (pages_at, rows_at, tiles_at) = (
+                &mut self.page_prefix,
+                &mut self.row_prefix,
+                &mut self.tile_prefix,
+            );
+            let page_prefix = pages_at.i64s_at(at, len);
+            let row_prefix = rows_at.i64s_at(at, len);
+            let tile_prefix = tiles_at.i64s_at(at, len);
+            let (mut pages, mut rows, mut tiles) = (0i64, 0i64, 0i64);
+            for (i, placed) in launch
+                .iter()
+                .map(|&(index, _)| &self.placed[index as usize])
+                .enumerate()
+            {
+                page_prefix[i] = pages;
+                row_prefix[i] = rows;
+                tile_prefix[i] = tiles;
+                pages += placed.pages;
+                rows += placed.rows;
+                tiles += placed.tiles;
+            }
+            page_prefix[launch.len()] = pages;
+            row_prefix[launch.len()] = rows;
+            tile_prefix[launch.len()] = tiles;
+            (pages, rows, tiles)
+        };
+        Counts { pages, rows, tiles }
     }
 
     /// Whether [Matmul::multiply] gives the tensor this kernel.
@@ -434,6 +741,38 @@ impl<'a> Matmul<'a> {
     /// tensors lie end to end, their places from [Matmul::output_offset].
     pub fn outputs(&self, start: usize, len: usize) -> &[f32] {
         self.outputs.f32s_ref(start, len)
+    }
+
+    /// `len` values of input `at`'s outputs from value `start`: what a block reads at once
+    /// whose tensors one launch took, their places from [Matmul::batch_places].
+    pub fn batch_outputs(&self, at: usize, start: usize, len: usize) -> &[f32] {
+        self.batch_outputs
+            .f32s_ref(at * self.batch_stride + start, len)
+    }
+
+    /// Where each tensor of `indices` finds its output of every input of a batch, among that
+    /// input's outputs of a launch of them together: after the rows of the tensors before it,
+    /// in the order given.
+    pub fn batch_places(&self, indices: &[u32]) -> Vec<usize> {
+        let mut place = 0;
+        indices
+            .iter()
+            .map(|&index| {
+                let at = place;
+                place += self.placed[index as usize].rows as usize;
+                at
+            })
+            .collect()
+    }
+
+    /// Every output of the batch set to a value no product gives, for a check: a kernel that
+    /// leaves a row of an input unwritten then cannot pass for one that wrote it.
+    pub fn poison_batch_outputs(&mut self) -> Result<()> {
+        self.wait()?;
+        self.batch_outputs
+            .f32s(self.batch_outputs_floats)
+            .fill(f32::NAN);
+        Ok(())
     }
 
     /// The outputs of tensor `index` set to a value no product gives, for a check: a kernel

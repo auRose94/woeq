@@ -1,16 +1,17 @@
-//! A prompt run through a model from its archive on the GPU, one token at a time, and what
-//! follows it by greedy choice. The logits go out as waeq's Python runtime writes them, to be
-//! laid beside them.
+//! A prompt run through a model from its archive on the GPU, and what follows it by greedy
+//! choice. The logits go out as waeq's Python runtime writes them, to be laid beside them.
 //!
 //! ```text
-//! cargo run --release --features hip --example hip_run -- ARCHIVE TOKENS_FILE OUT_PREFIX [NEW_TOKENS]
+//! cargo run --release --features hip --example hip_run -- ARCHIVE TOKENS_FILE OUT_PREFIX [NEW_TOKENS] [CHUNK]
 //! ```
 //!
 //! `TOKENS_FILE` holds token ids, whitespace apart. `OUT_PREFIX.f32` gets the logits of every
 //! position, float32 little-endian over the vocabulary, and `OUT_PREFIX.json` its shape; with
 //! `NEW_TOKENS`, as many tokens are chosen after the prompt and written to `OUT_PREFIX.ids`,
-//! with the time each took. The launches here are a layer's at a time, a few milliseconds on
-//! a model of billions of parameters, so none runs long.
+//! with the time each took. The prompt is read `CHUNK` tokens at a time, 32 unless said, every
+//! product of a chunk in one launch; with one, a token at a time. The launches here are a
+//! layer's for a chunk, a few milliseconds on a model of billions of parameters, so none runs
+//! long.
 
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -24,7 +25,7 @@ use woeq::runner::{Qwen2, ordered};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        eprintln!("usage: hip_run ARCHIVE TOKENS_FILE OUT_PREFIX [NEW_TOKENS]");
+        eprintln!("usage: hip_run ARCHIVE TOKENS_FILE OUT_PREFIX [NEW_TOKENS] [CHUNK]");
         std::process::exit(2);
     }
     let archive = Archive::open(&args[1]).expect("open the archive");
@@ -40,24 +41,45 @@ fn main() {
     let new_tokens: usize = args
         .get(4)
         .map_or(0, |n| n.parse().expect("a number of tokens"));
+    let chunk: usize = args
+        .get(5)
+        .map_or(32, |n| n.parse().expect("a number of tokens at a time"));
     let mut model = Qwen2::new(&archive, &set, ids.len() + new_tokens).expect("the model");
 
     let started = Instant::now();
     let mut logits = Vec::new();
     let mut last = Vec::new();
     let mut prompt_times = Vec::new();
-    for &token in &ids {
-        let one = Instant::now();
-        last = model.forward(&mut matmul, token).expect("the forward");
-        prompt_times.push(one.elapsed());
-        logits.extend_from_slice(&last);
+    if chunk > 1 {
+        logits = model.read(&mut matmul, &ids, chunk).expect("the prompt");
+        let vocab = logits.len() / ids.len();
+        last = logits[(ids.len() - 1) * vocab..].to_vec();
+    } else {
+        for &token in &ids {
+            let one = Instant::now();
+            last = model.forward(&mut matmul, token).expect("the forward");
+            prompt_times.push(one.elapsed());
+            logits.extend_from_slice(&last);
+        }
     }
-    println!(
-        "{} positions in {:?}; the last took {:?}",
-        ids.len(),
-        started.elapsed(),
-        prompt_times.last().expect("a position")
-    );
+    let prompt_time = started.elapsed();
+    if chunk > 1 {
+        println!(
+            "{} positions in {:?}, {} chunks of {chunk}: {} tokens a second",
+            ids.len(),
+            prompt_time,
+            ids.len().div_ceil(chunk),
+            ids.len() as f64 / prompt_time.as_secs_f64()
+        );
+    } else {
+        println!(
+            "{} positions in {:?}, a token at a time: {} tokens a second; the last took {:?}",
+            ids.len(),
+            prompt_time,
+            ids.len() as f64 / prompt_time.as_secs_f64(),
+            prompt_times.last().expect("a position")
+        );
+    }
     write_f32s(Path::new(&format!("{}.f32", args[3])), &logits);
     std::fs::write(
         Path::new(&format!("{}.json", args[3])),

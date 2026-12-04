@@ -263,6 +263,16 @@ and three pages and of two rows with two and a half; pages of 7 and 8 bits, whos
 kernel's bits, over the same elements, and before every product the check sets the output
 to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
 
+Several inputs at once, a prompt's tokens, go through two kernels of their own,
+[Matmul::set_inputs] and [Matmul::multiply_batch]: the generic one, for any pages, and the
+one for runs of rows, for runs of one row or of two. Every input's product is the same bits
+as that input's product alone, a thread adding each input's products in the same order over
+the same elements; the check on the golden archive runs them too, and a test lays batches of
+1, 7, 8, 9 and 17 inputs against each input's own product. A page's table serves every input
+and a thread decodes its weights once for all of them, so the weights are read once whatever
+the count: on the 1.5B at 6 bits a pass over the text model's weights costs 7 ms for one
+input and 260 ms for 128 together, 2 ms an input, 0.65 trillion multiplies a second.
+
 | A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
 |---|---:|---:|---:|---:|
 | Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 64 ms | 15.5 tokens/s, 197 GiB/s | 12.6 tokens/s |
@@ -271,8 +281,8 @@ to a value no product gives, so a kernel that leaves a row unwritten cannot pass
 | Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 7.3 ms | 136 tokens/s, 169 GiB/s | 73.7 tokens/s |
 | Flint-1.1 6-bit: the same tensors | 1.83 GiB | 9.5 ms | 105 tokens/s, 193 GiB/s | not measured |
 
-That is the weight products of one token, nothing else: no attention, no prefill (several
-columns at once), no sampling, with the token's tensors in as few launches as there are
+That is the weight products of one token, nothing else: no attention, no sampling, with the
+token's tensors in as few launches as there are
 widths and lengths of run. A model cannot run that way: one layer needs the last one's
 outputs. [Matmul::launch] makes a layer's launches and leaves them to the device, each
 launch's jobs in their own slot of a ring, and [Matmul::wait] waits for a whole series at
@@ -301,6 +311,7 @@ cargo run --release --features hip --example hip_bench -- model.waeq profile den
 cargo run --release --features hip --example hip_bench -- model.waeq dense 5
 cargo run --release --features hip --example hip_bench -- model.waeq moe 5
 cargo run --release --features hip --example hip_bench -- model.waeq waits dense   # a layer at a time
+cargo run --release --features hip --example hip_bench -- model.waeq batches dense   # several inputs at once
 ```
 
 The example measures the kernel on small matrices first and refuses a launch its rate
@@ -316,13 +327,17 @@ it names, since its machines have none; nothing of it runs there.
 Behind the same feature, `runner` reads a Qwen2 model from its archive and generates from
 it: the weight products on the GPU through [Matmul], and around them, on the CPU in
 float32, the norm, the rotary position, the attention over the cache and the gated unit
-(`nn`, plain functions with their own tests). One token at a time, a layer in four
-launches. There is no prefill and no tokenizer in it: the example takes token ids and
-gives token ids back, with the logits of every position written as waeq's Python runtime
-writes them, to be laid beside that runtime's.
+(`nn`, plain functions with their own tests). A token at a time, a layer in four launches;
+or a prompt several tokens at a time, every product of a chunk in one launch through the
+kernels for a batch, with the same glue round them a position at a time. There is no
+tokenizer in it: the example takes token ids and gives token ids back, with the logits of
+every position written as waeq's Python runtime writes them, to be laid beside that
+runtime's. `hip_run` reads the prompt 32 tokens at a time unless told another chunk, and one
+token at a time with a chunk of one.
 
 ```bash
 cargo run --release --features hip --example hip_run -- model.waeq tokens.txt out 64
+cargo run --release --features hip --example hip_run -- model.waeq tokens.txt out 64 1
 ```
 
 On Qwen2.5-1.5B-Instruct at 6 bits (the same GPU) its logits are that runtime's own
@@ -334,6 +349,12 @@ the same run, 213 a second. Of the 13.3 ms a token, about 6 ms is a layer's four
 each filling with blocks and draining, 2.3 ms the writes of the layers' inputs, and 1 ms
 the CPU's attention and gates at 112 tokens of context. The attention runs on one thread
 and grows with the context.
+
+The prompt read several at a time takes 0.68 s for 112 tokens, 164 a second, where a token
+at a time takes 1.52 s: of it 0.6 s is the products and 0.1 s the CPU's attention, gates and
+norms. The logits are the token at a time's own bits, all 112 positions of them, a chunk of
+8 or of 112 alike: an input's product in a batch is that input's own, and the rest is the
+same arithmetic on it.
 
 ## Layout
 
@@ -351,7 +372,7 @@ and grows with the context.
 | `src/hip/`, `build.rs` | multiplying from those pages on a GPU through HIP, behind the `hip` feature; `hipcc` compiles the kernels only with it |
 | `examples/hip_bench.rs` | the kernels checked and measured on an archive, with the guard a display's GPU asks for |
 | `src/nn.rs` | what goes around the products on the CPU: a norm, the rotary position, a position's attention over a cache, a gated unit, and an exponential a loop can widen |
-| `src/runner.rs`, `examples/hip_run.rs` | a Qwen2 model run from its archive, a token at a time, behind the `hip` feature; the example that writes its logits beside the Python runtime's |
+| `src/runner.rs`, `examples/hip_run.rs` | a Qwen2 model run from its archive, a token at a time or a prompt several at a time, behind the `hip` feature; the example that writes its logits beside the Python runtime's |
 | `src/fit.rs`, `src/spline.rs` | the encoder's page fit: order statistics, Lloyd iterations, the knots; torch's `linspace` |
 | `src/safetensors.rs`, `src/group.rs` | the checkpoint read (header, shards, tied weights); the grouping of a layer's tensors into trajectories |
 | `src/pyjson.rs`, `src/encode.rs` | JSON written as Python writes it, for a manifest that can be patched; the encode pipeline and the archive written in place |
