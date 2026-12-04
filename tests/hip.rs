@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use woeq::container::Archive;
 use woeq::dtype::OutDtype;
 use woeq::hip::{CHECK_LIMIT, Check, Device, MAX_LEVELS, Matmul, check, pattern};
-use woeq::pages::page_tensors;
+use woeq::pages::{PageSet, PageTensor, page_tensors};
+use woeq::runner::ordered;
 
 fn golden(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -108,7 +109,7 @@ fn set_inputs(matmul: &mut Matmul, indices: &[u32]) {
 fn outputs(matmul: &Matmul, indices: &[u32]) -> Vec<Vec<f32>> {
     indices
         .iter()
-        .map(|&i| matmul.output(i as usize).unwrap())
+        .map(|&i| matmul.output(i as usize).to_vec())
         .collect()
 }
 
@@ -153,7 +154,7 @@ fn a_full_ring_waits_before_a_slot_is_refilled() {
             .iter()
             .map(|&i| {
                 matmul.multiply(&[i], dtype).unwrap();
-                matmul.output(i as usize).unwrap()
+                matmul.output(i as usize).to_vec()
             })
             .collect();
         // Then every output made something else, so that a launch the device never ran as
@@ -187,7 +188,7 @@ fn a_full_ring_waits_before_a_slot_is_refilled() {
             started.elapsed() - queued
         );
         for (&i, want) in indices.iter().zip(&reference) {
-            let got = matmul.output(i as usize).unwrap();
+            let got = matmul.output(i as usize).to_vec();
             assert!(
                 same_bits(std::slice::from_ref(want), std::slice::from_ref(&got)),
                 "{} differs after launches the ring gave it no time for",
@@ -218,4 +219,96 @@ fn a_pass_launches_one_kernel_a_kind() {
         assert_eq!(matmul.launches(indices), kinds.len());
         assert_eq!(matmul.launches(&[]), 0);
     });
+}
+
+#[test]
+fn a_row_range_decodes_as_its_slice_of_the_whole() {
+    on_golden(|matmul, indices| {
+        let dtype = OutDtype::BFloat16;
+        // A tensor of at least three rows, each a whole page.
+        let found = indices.iter().copied().find(|&i| {
+            let t = &matmul.tensors()[i as usize];
+            t.cols() % t.page_size as u64 == 0 && t.rows() >= 3
+        });
+        let Some(i) = found else {
+            eprintln!("the golden archive has no tensor of three rows of whole pages: none read");
+            return;
+        };
+        let (cols, rows) = (
+            matmul.tensors()[i as usize].cols() as usize,
+            matmul.tensors()[i as usize].rows(),
+        );
+        let whole = matmul.decode(i as usize, dtype).unwrap();
+        let part = matmul.rows(i as usize, 1, 2, dtype).unwrap();
+        assert!(same_bits(
+            std::slice::from_ref(&whole[cols..3 * cols].to_vec()),
+            std::slice::from_ref(&part)
+        ));
+        assert!(matmul.rows(i as usize, rows - 1, 2, dtype).is_err());
+        assert!(matmul.rows(i as usize, 0, 0, dtype).is_err());
+    });
+}
+
+#[test]
+fn the_outputs_lie_where_their_places_say() {
+    on_golden(|matmul, indices| {
+        set_inputs(matmul, indices);
+        matmul.multiply(indices, OutDtype::BFloat16).unwrap();
+        for &i in indices {
+            let rows = matmul.tensors()[i as usize].rows() as usize;
+            let at = matmul.output_offset(i as usize);
+            assert_eq!(matmul.outputs(at, rows), matmul.output(i as usize));
+        }
+    });
+}
+
+#[test]
+fn an_ordered_set_keeps_a_layer_together() {
+    let tensor = |name: &str| PageTensor {
+        name: name.into(),
+        shape: vec![512, 512],
+        bits: 4,
+        page_size: 512,
+        num_pages: 512,
+        knots: 8,
+        curve: 0,
+        y_knots: woeq::container::ArrayInfo {
+            offset: 0,
+            length: 0,
+            shape: Vec::new(),
+            dtype: "uint8".into(),
+        },
+        packed_idx: woeq::container::ArrayInfo {
+            offset: 0,
+            length: 0,
+            shape: Vec::new(),
+            dtype: "uint8".into(),
+        },
+    };
+    let names = [
+        "model.layers.1.self_attn.v_proj.weight",
+        "lm_head.weight",
+        "model.layers.10.mlp.up_proj.weight",
+        "model.layers.2.self_attn.q_proj.weight",
+        "model.layers.1.mlp.gate_proj.weight",
+        "model.layers.1.self_attn.k_proj.weight",
+    ];
+    let set = PageSet {
+        tensors: names.iter().map(|n| tensor(n)).collect(),
+        ..PageSet::default()
+    };
+    let ordered: Vec<String> = ordered(set).tensors.into_iter().map(|t| t.name).collect();
+    // What belongs to no layer first; then a layer at a time by number, its attention
+    // before its feed-forward block, and the archive's order within each.
+    assert_eq!(
+        ordered,
+        [
+            "lm_head.weight",
+            "model.layers.1.self_attn.v_proj.weight",
+            "model.layers.1.self_attn.k_proj.weight",
+            "model.layers.1.mlp.gate_proj.weight",
+            "model.layers.2.self_attn.q_proj.weight",
+            "model.layers.10.mlp.up_proj.weight",
+        ]
+    );
 }

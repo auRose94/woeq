@@ -906,10 +906,6 @@ int wq_download(void* host, const void* dev, size_t bytes) {
     return (int)hipMemcpy(host, dev, bytes, hipMemcpyDeviceToHost);
 }
 
-int wq_upload(void* dev, const void* host, size_t bytes) {
-    return (int)hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice);
-}
-
 // The product and the dense decode, as the jobs at `jobs` say. Mode 0 is the generic
 // product, one block a row over `blocks` rows; mode 1 the dense decode of the jobs' pages,
 // one block a page over `blocks` pages; mode 2 the product for the published pages, one

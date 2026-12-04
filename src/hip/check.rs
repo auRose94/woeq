@@ -226,7 +226,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
             let started = Instant::now();
             matmul.multiply_with(&[index as u32], dtype, Kernel::Generic)?;
             report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
-            let generic = matmul.output(index)?;
+            let generic = matmul.output(index).to_vec();
             let error = generic
                 .iter()
                 .zip(&reference)
@@ -240,7 +240,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                 }
                 matmul.poison_output(index)?;
                 matmul.multiply_with(&[index as u32], dtype, kernel)?;
-                let got = matmul.output(index)?;
+                let got = matmul.output(index).to_vec();
                 if !same_bits(&generic, &got) {
                     if std::env::var_os("WOEQ_HIP_DEBUG").is_some() {
                         eprintln!(

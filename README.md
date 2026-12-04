@@ -308,6 +308,30 @@ says will run long: on a GPU that also drives a display, a kernel that outruns t
 driver's hang limit resets the graphics stack. The library itself limits nothing; that
 care is the caller's.
 
+## A model, from its archive
+
+Behind the same feature, `runner` reads a Qwen2 model from its archive and generates from
+it: the weight products on the GPU through [Matmul], and around them, on the CPU in
+float32, the norm, the rotary position, the attention over the cache and the gated unit
+(`nn`, plain functions with their own tests). One token at a time, a layer in four
+launches. There is no prefill and no tokenizer in it: the example takes token ids and
+gives token ids back, with the logits of every position written as waeq's Python runtime
+writes them, to be laid beside that runtime's.
+
+```bash
+cargo run --release --features hip --example hip_run -- model.waeq tokens.txt out 64
+```
+
+On Qwen2.5-1.5B-Instruct at 6 bits (the same GPU) its logits are that runtime's own
+float32 logits to within 7e-5 over a prompt of 112 tokens, with the same first choice at
+every one of them, and its 64 greedy tokens are the 64 that runtime's own generation
+gives. It generates at 73 tokens a second where the runtime, on the same CPU's sixteen
+threads in float32, gives 0.84; the products of a token read in one launch take 4.7 ms in
+the same run, 213 a second. Of the 13.3 ms a token, about 6 ms is a layer's four launches
+each filling with blocks and draining, 2.3 ms the writes of the layers' inputs, and 1 ms
+the CPU's attention and gates at 112 tokens of context. The attention runs on one thread
+and grows with the context.
+
 ## Layout
 
 | File | Holds |
@@ -323,6 +347,8 @@ care is the caller's.
 | `src/pages.rs` | the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place |
 | `src/hip/`, `build.rs` | multiplying from those pages on a GPU through HIP, behind the `hip` feature; `hipcc` compiles the kernels only with it |
 | `examples/hip_bench.rs` | the kernels checked and measured on an archive, with the guard a display's GPU asks for |
+| `src/nn.rs` | what goes around the products on the CPU: a norm, the rotary position, a position's attention over a cache, a gated unit, and an exponential a loop can widen |
+| `src/runner.rs`, `examples/hip_run.rs` | a Qwen2 model run from its archive, a token at a time, behind the `hip` feature; the example that writes its logits beside the Python runtime's |
 | `src/fit.rs`, `src/spline.rs` | the encoder's page fit: order statistics, Lloyd iterations, the knots; torch's `linspace` |
 | `src/safetensors.rs`, `src/group.rs` | the checkpoint read (header, shards, tied weights); the grouping of a layer's tensors into trajectories |
 | `src/pyjson.rs`, `src/encode.rs` | JSON written as Python writes it, for a manifest that can be patched; the encode pipeline and the archive written in place |

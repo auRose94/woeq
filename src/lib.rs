@@ -45,10 +45,13 @@ pub mod group;
 #[cfg(feature = "hip")]
 pub mod hip;
 pub mod lookup;
+pub mod nn;
 pub mod pages;
 pub mod parallel;
 pub mod pyjson;
 pub mod quantile;
+#[cfg(feature = "hip")]
+pub mod runner;
 pub mod safetensors;
 pub mod spline;
 pub mod tensor;

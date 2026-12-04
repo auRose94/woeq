@@ -133,6 +133,16 @@ impl Shared {
         unsafe { slice::from_raw_parts_mut(self.host.cast::<f32>(), len) }
     }
 
+    /// `len` values from `at`, in values, as they are.
+    pub(crate) fn f32s_ref(&self, at: usize, len: usize) -> &[f32] {
+        unsafe { slice::from_raw_parts(self.host.cast::<f32>().add(at), len) }
+    }
+
+    /// `len` values from `at`, in values.
+    pub(crate) fn f32s_at(&mut self, at: usize, len: usize) -> &mut [f32] {
+        unsafe { slice::from_raw_parts_mut(self.host.cast::<f32>().add(at), len) }
+    }
+
     /// `len` values from `at`, in values.
     pub(crate) fn i64s_at(&mut self, at: usize, len: usize) -> &mut [i64] {
         unsafe { slice::from_raw_parts_mut(self.host.cast::<i64>().add(at), len) }
@@ -155,30 +165,6 @@ impl DeviceMemory {
         let mut pointer = null_mut();
         ffi::check(unsafe { ffi::wq_alloc_device(bytes, &mut pointer) }, what)?;
         Ok(DeviceMemory { pointer })
-    }
-
-    /// `count` floats from `offset`, a float offset, set to the value no product gives.
-    pub(crate) fn poison_f32s(&mut self, offset: usize, count: usize) -> Result<()> {
-        self.upload_f32s(offset, &vec![f32::NAN; count])
-    }
-
-    /// `values` to `offset`, a float offset.
-    fn upload_f32s(&self, offset: usize, values: &[f32]) -> Result<()> {
-        let at = unsafe {
-            self.pointer
-                .cast::<u8>()
-                .add(offset * std::mem::size_of::<f32>())
-        };
-        ffi::check(
-            unsafe {
-                ffi::wq_upload(
-                    at.cast(),
-                    values.as_ptr().cast(),
-                    std::mem::size_of_val(values),
-                )
-            },
-            "uploading to the device",
-        )
     }
 
     /// `count` floats from `offset`, a float offset.

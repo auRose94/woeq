@@ -26,7 +26,7 @@
 //! let cols = set.tensors[head].cols() as usize;
 //! matmul.set_input(head, &vec![0.5; cols]);
 //! let seconds = matmul.multiply(&[head as u32], OutDtype::BFloat16)?;
-//! let y = matmul.output(head)?;
+//! let y = matmul.output(head);
 //! # let _ = seconds;
 //! # Ok::<(), woeq::Error>(())
 //! ```

@@ -32,6 +32,11 @@ memmap2 = { version = "0.9", optional = true }
 name = "hip_bench"
 required-features = ["hip"]
 
+[[example]]
+# A model run from its archive, a token at a time: with the feature only, as it takes a GPU.
+name = "hip_run"
+required-features = ["hip"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

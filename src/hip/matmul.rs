@@ -94,15 +94,17 @@ pub struct Latency {
 
 /// A matrix-vector product from the pages of an archive's tensors, on the device.
 ///
-/// The archive is read where [MappedArchive] holds it. Each tensor's input lives in memory
-/// the device reads in place, its output in the device's own memory.
+/// The archive is read where [MappedArchive] holds it. Each tensor's input and output live
+/// in host memory the device reaches in place.
 /// The levels are the CPU decoder's bits; each thread adds its products in a fixed order,
 /// so an output is the same bits for the same input.
 pub struct Matmul<'a> {
     set: &'a PageSet,
     placed: Vec<Placed>,
     inputs: Shared,
-    outputs: DeviceMemory,
+    /// In host memory too, where the kernels write it: the host reads an output where it
+    /// lies, with no copy.
+    outputs: Shared,
     /// The dense decode's buffer, of `dense_bytes`.
     dense: DeviceMemory,
     dense_bytes: usize,
@@ -252,7 +254,7 @@ impl<'a> Matmul<'a> {
                 input as usize * size_of::<f32>() + 64,
                 "allocating the inputs",
             )?,
-            outputs: DeviceMemory::new(
+            outputs: Shared::new(
                 output as usize * size_of::<f32>() + 64,
                 "allocating the outputs",
             )?,
@@ -414,12 +416,24 @@ impl<'a> Matmul<'a> {
         groups
     }
 
-    /// The outputs of tensor `index` from the last launches, which the copy is ordered
-    /// after: one value a row.
-    pub fn output(&self, index: usize) -> Result<Vec<f32>> {
+    /// The outputs of tensor `index` from the last launches waited for, one value a row,
+    /// where the kernels wrote them.
+    pub fn output(&self, index: usize) -> &[f32] {
         let placed = &self.placed[index];
         self.outputs
-            .download_f32s(placed.output as usize, placed.rows as usize)
+            .f32s_ref(placed.output as usize, placed.rows as usize)
+    }
+
+    /// Where tensor `index`'s output lies among the outputs, in values. The outputs sit
+    /// end to end in the order of the set.
+    pub fn output_offset(&self, index: usize) -> usize {
+        self.placed[index].output as usize
+    }
+
+    /// `len` values of the outputs from value `start`: what a block reads at once whose
+    /// tensors lie end to end, their places from [Matmul::output_offset].
+    pub fn outputs(&self, start: usize, len: usize) -> &[f32] {
+        self.outputs.f32s_ref(start, len)
     }
 
     /// The outputs of tensor `index` set to a value no product gives, for a check: a kernel
@@ -428,7 +442,9 @@ impl<'a> Matmul<'a> {
         self.wait()?;
         let placed = &self.placed[index];
         self.outputs
-            .poison_f32s(placed.output as usize, placed.rows as usize)
+            .f32s_at(placed.output as usize, placed.rows as usize)
+            .fill(f32::NAN);
+        Ok(())
     }
 
     /// The curve tensor `index` is evaluated on.
@@ -617,11 +633,85 @@ impl<'a> Matmul<'a> {
         })
     }
 
+    /// Tensor `index` as a kernel's job, its product going to its output.
+    fn job(&self, index: u32, round_mode: i32, dense: *mut f32) -> Job {
+        let tensor = &self.set.tensors[index as usize];
+        let placed = &self.placed[index as usize];
+        let floats = |at: i64| unsafe { self.inputs.dev.cast::<f32>().add(at as usize) };
+        Job {
+            packed: placed.packed,
+            knots: placed.knots,
+            x: floats(placed.input),
+            y: unsafe { self.outputs.dev.cast::<f32>().add(placed.output as usize) },
+            dense,
+            numel: placed.numel,
+            cols: placed.cols,
+            pages: placed.pages,
+            bits: tensor.bits as i32,
+            page_size: tensor.page_size as i32,
+            round_mode,
+            row_step: tensor.run_rows().unwrap_or(1) as i32,
+            curve: unsafe { self.curve_table().add(tensor.curve) },
+        }
+    }
+
+    /// `count` rows of tensor `index` from row `first`, decoded on the device as float32 with
+    /// the levels rounded to `dtype` first, as the CPU decoder gives them: a row of a table a
+    /// token gathers from, without the table. The tensor's rows must be whole pages.
+    pub fn rows(
+        &mut self,
+        index: usize,
+        first: u64,
+        count: u64,
+        dtype: OutDtype,
+    ) -> Result<Vec<f32>> {
+        let tensor = &self.set.tensors[index];
+        let page = tensor.page_size as u64;
+        let cols = tensor.cols();
+        if count == 0 || !cols.is_multiple_of(page) || first + count > tensor.rows() {
+            return Err(Error::Unsupported(format!(
+                "{}: {} rows from row {}, of a tensor of {} rows of {cols} elements on pages of {page}",
+                tensor.name,
+                count,
+                first,
+                tensor.rows()
+            )));
+        }
+        let numel = (count * cols) as usize;
+        let bytes = numel * size_of::<f32>() + 64;
+        if self.dense_bytes < bytes {
+            self.dense = DeviceMemory::new(bytes, "allocating the decode's buffer")?;
+            self.dense_bytes = bytes;
+        }
+        // The same tensor, read from the first wanted page.
+        let (first_page, pages) = (first * (cols / page), count * (cols / page));
+        let round_mode = ffi::round_mode(dtype)?;
+        let slot = self.slot()?;
+        let mut job = self.job(index as u32, round_mode, self.dense.pointer.cast::<f32>());
+        job.packed = unsafe {
+            job.packed
+                .add((first_page * page * tensor.bits as u64 / 8) as usize)
+        };
+        job.knots = unsafe { job.knots.add((first_page * tensor.knots as u64) as usize) };
+        job.numel = numel as i64;
+        job.pages = pages as i64;
+        unsafe { write(self.jobs.host.cast::<Job>().add(slot * self.slot_jobs), job) };
+        self.page_prefix
+            .i64s_at(slot * self.slot_prefix, 2)
+            .copy_from_slice(&[0, pages as i64]);
+        self.run(slot, &self.page_prefix, 1, pages as i64, PAGES)?;
+        self.wait()?;
+        self.dense.download_f32s(0, numel)
+    }
+
     /// The jobs of `indices` in slot `slot` of the job buffers, with the block count before
     /// each for every kernel; `dense` is where a decode writes.
     fn place(&mut self, slot: usize, indices: &[u32], round_mode: i32, dense: *mut f32) -> Counts {
+        let jobs = unsafe { self.jobs.host.cast::<Job>().add(slot * self.slot_jobs) };
+        for (i, &index) in indices.iter().enumerate() {
+            unsafe { write(jobs.add(i), self.job(index, round_mode, dense)) };
+        }
         // The three count buffers side by side, borrowed one field at a time.
-        let curve_table = self.curve_table();
         let (at, len) = (slot * self.slot_prefix, indices.len() + 1);
         let (pages_at, rows_at, tiles_at) = (
             &mut self.page_prefix,
@@ -631,36 +721,12 @@ impl<'a> Matmul<'a> {
         let page_prefix = pages_at.i64s_at(at, len);
         let row_prefix = rows_at.i64s_at(at, len);
         let tile_prefix = tiles_at.i64s_at(at, len);
-        let jobs = unsafe { self.jobs.host.cast::<Job>().add(slot * self.slot_jobs) };
         let (mut pages, mut rows, mut tiles) = (0i64, 0i64, 0i64);
-        for (i, &index) in indices.iter().enumerate() {
-            let tensor = &self.set.tensors[index as usize];
-            let placed = &self.placed[index as usize];
-            let floats = |at: i64| unsafe { self.inputs.dev.cast::<f32>().add(at as usize) };
-            unsafe {
-                write(
-                    jobs.add(i),
-                    Job {
-                        packed: placed.packed,
-                        knots: placed.knots,
-                        x: floats(placed.input),
-                        y: self
-                            .outputs
-                            .pointer
-                            .cast::<f32>()
-                            .add(placed.output as usize),
-                        dense,
-                        numel: placed.numel,
-                        cols: placed.cols,
-                        pages: placed.pages,
-                        bits: tensor.bits as i32,
-                        page_size: tensor.page_size as i32,
-                        round_mode,
-                        row_step: tensor.run_rows().unwrap_or(1) as i32,
-                        curve: curve_table.add(tensor.curve),
-                    },
-                );
-            }
+        for (i, placed) in indices
+            .iter()
+            .map(|&index| &self.placed[index as usize])
+            .enumerate()
+        {
             page_prefix[i] = pages;
             row_prefix[i] = rows;
             tile_prefix[i] = tiles;
