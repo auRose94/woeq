@@ -26,8 +26,10 @@ fn main() {
 
     let object = out.join("kernels.o");
     let mut compile = Command::new(&hipcc);
+    // Position-independent: the object goes into executables and shared libraries that are,
+    // and ROCm's own compiler does not make it so unless told, unlike a distribution's.
     compile
-        .args(["-c", "-O3", "-ffp-contract=off", "-std=c++17"])
+        .args(["-c", "-O3", "-ffp-contract=off", "-std=c++17", "-fPIC"])
         .arg(&source)
         .arg("-o")
         .arg(&object);
