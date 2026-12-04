@@ -1,5 +1,5 @@
 {
- "payload_sha256": "f9582f8b4e8c592a759d1b8b63408c9bdfa0356963e146ccab47e683639d94ae",
+ "payload_sha256": "7a3005b974ce3c00322278f5cbc984960302d6b9e9cd80e6daf5289182fea7a9",
  "tensors": {
   "norm.weight": {
    "float32": {
@@ -342,6 +342,75 @@
     "shape": [
      9,
      1280
+    ]
+   }
+  },
+  "whole_one.weight": {
+   "float32": {
+    "sha256": "73799fa35a4684480bfe8209e22af5bfa0c97e78452b000a22b3aea069380754",
+    "shape": [
+     20,
+     512
+    ]
+   },
+   "bfloat16": {
+    "sha256": "3df679e6985aab93afb10d45d7e806a3cc7c92fd8dc50303efeba309ab29144f",
+    "shape": [
+     20,
+     512
+    ]
+   },
+   "float16": {
+    "sha256": "4730408f34199194d4972cdfe090b7e9bc4568540063326f322fff4263e89d19",
+    "shape": [
+     20,
+     512
+    ]
+   }
+  },
+  "whole_even.weight": {
+   "float32": {
+    "sha256": "bd31e22613f26199efb35da84e890757395404fde0f7b2a11966f8fc452ff5ff",
+    "shape": [
+     9,
+     1024
+    ]
+   },
+   "bfloat16": {
+    "sha256": "7cf4751ab42db88da9f6222395882b9a1b6326a734cf6f6724a6b91b4de93721",
+    "shape": [
+     9,
+     1024
+    ]
+   },
+   "float16": {
+    "sha256": "2c5b8c45d27e2d72cd37619a142a223a29908b960de4dda3b8fdbd601d990100",
+    "shape": [
+     9,
+     1024
+    ]
+   }
+  },
+  "whole_odd.weight": {
+   "float32": {
+    "sha256": "eb040c2c8a9432752e9d6a9d347aa4045e50e70fe02c8eee66c9e4bcd7ed6206",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "bfloat16": {
+    "sha256": "a5e9328f0170a9817be3c4822e8975691383ebd1942e614e31085bd11012a19f",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "float16": {
+    "sha256": "528acdd4b002dd1f8f295ca683c3a960f78da38aa7033255f8c3ccffed66359e",
+    "shape": [
+     13,
+     1536
     ]
    }
   },

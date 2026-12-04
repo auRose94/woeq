@@ -184,6 +184,11 @@ def small_archive(path: Path) -> dict:
     standalone("emb.weight", source(40, 96, seed=19), cfg(bits=6))
     # rows of two and a half pages: pages that lie whole inside rows that do not start on one
     standalone("wide.weight", source(9, 1280, seed=22), cfg("spline_quantile", bits=4))
+    # rows of whole pages, for the kernel that takes eight rows at a time: one page a row, an
+    # even and an odd number of pages, and last runs of fewer than eight rows
+    standalone("whole_one.weight", source(20, 512, seed=23), cfg("spline_quantile", bits=4))
+    standalone("whole_even.weight", source(9, 1024, seed=24), cfg("spline_quantile", bits=4))
+    standalone("whole_odd.weight", source(13, 1536, seed=25), cfg("spline_quantile", bits=4))
 
     # the older Chebyshev page codec
     standalone("cheb.weight", source(77, 130, seed=20), cfg("quantile_curve", bits=4))
