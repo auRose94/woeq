@@ -436,6 +436,19 @@ fn decoding_into_a_callers_buffer_matches_a_fresh_tensor() {
 }
 
 #[test]
+fn the_supported_check_matches_what_decodes() {
+    let archive = Archive::open(golden("small.waeq")).unwrap();
+    let names: Vec<String> = archive
+        .manifest()
+        .tensor_names()
+        .map(str::to_string)
+        .collect();
+    assert!(woeq::decode::unsupported(&archive, names).is_empty());
+    let listed = woeq::decode::unsupported(&archive, ["w4.weight", "no.such.tensor", "ident4.0"]);
+    assert_eq!(listed, ["no.such.tensor"]);
+}
+
+#[test]
 fn unknown_codecs_and_names_are_reported() {
     let archive = Archive::open(golden("small.waeq")).unwrap();
     let error = decode_named(

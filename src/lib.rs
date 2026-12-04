@@ -13,7 +13,7 @@
 //! - [spline], [quantile]: the curve a page is stored as
 //! - [trajectory]: the weights that combine a group's basis tensors into one member
 //! - [decode]: the codec dispatch that ties them together
-//! - [bits], [convert]: the primitives everything else shares
+//! - [bits], [convert], [lookup]: the primitives everything else shares
 //!
 //! # Example
 //!
@@ -36,6 +36,7 @@ pub mod convert;
 pub mod decode;
 pub mod dtype;
 pub mod error;
+pub mod lookup;
 pub mod parallel;
 pub mod quantile;
 pub mod spline;

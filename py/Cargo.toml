@@ -5,7 +5,7 @@ edition = "2024"
 description = "WoEQ for Python: decodes .waeq archives into tensors Python already owns"
 license = "MIT"
 authors = ["Rosemary Mercury"]
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 
 [lib]

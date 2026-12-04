@@ -7,6 +7,7 @@ use crate::container::{Archive, ArrayInfo, Entry, meta_f64_list, meta_u64};
 use crate::convert::{Bf16, Element, F16};
 use crate::dtype::{Dtype, OutDtype};
 use crate::error::{Error, Result};
+use crate::lookup::Lookup;
 use crate::parallel::{self, Chunk};
 use crate::quantile::LevelCurve;
 use crate::tensor::{Tensor, aligned_zeroes, view_mut, view_ref};
@@ -215,6 +216,49 @@ pub fn decode_named_at(
         }
     }
     Ok(tensor)
+}
+
+/// Whether the decoders here can decode the tensor of that name, by its codec: the
+/// codecs `decode_blob_into` and `decode_basis_into` dispatch to, and no other.
+fn supports(archive: &Archive, name: &str) -> bool {
+    let Ok((entry, member)) = archive.lookup(name) else {
+        return false;
+    };
+    let mode = || entry.meta.get("trajectory_mode").and_then(Value::as_str);
+    match member {
+        None => matches!(
+            entry.codec.as_str(),
+            "passthrough" | "spline_quantile" | "quantile_curve"
+        ),
+        Some(_) => match entry.codec.as_str() {
+            "hybrid" => {
+                matches!(mode(), Some("spline" | "chebyshev"))
+                    && matches!(
+                        entry
+                            .meta
+                            .get("sub_codec")
+                            .and_then(Value::as_str)
+                            .unwrap_or("quantile_curve"),
+                        "spline_quantile" | "quantile_curve"
+                    )
+            }
+            "layer_chebyshev" | "layer_spline" => true,
+            _ => false,
+        },
+    }
+}
+
+/// The names among `names` this crate cannot decode yet: an archive its caller has
+/// to read another way. One look at each entry's codec, before anything is decoded.
+pub fn unsupported<S: AsRef<str>>(
+    archive: &Archive,
+    names: impl IntoIterator<Item = S>,
+) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| !supports(archive, name.as_ref()))
+        .map(|name| name.as_ref().to_string())
+        .collect()
 }
 
 /// One blob as the decoders see it: a standalone tensor, or one basis tensor of a
@@ -561,6 +605,13 @@ fn decode_page_tensor<E: Element>(
     // A chunk can be read on its own only where the pages fill whole bytes; otherwise
     // (a page smaller than a byte holds) the whole coordinate stream is read at once.
     let byte_aligned = bits_per_page.is_multiple_of(8);
+    // A page's coordinates can be read straight out of the chunk's stream only when the
+    // vector path takes them; otherwise they are unpacked first, one to a byte.
+    let lookup = if byte_aligned {
+        Lookup::for_page(meta.bits, std::mem::size_of::<E>())
+    } else {
+        Lookup::Scalar
+    };
     let chunk_pages = if byte_aligned {
         CHUNK_PAGES
     } else {
@@ -594,8 +645,10 @@ fn decode_page_tensor<E: Element>(
                 resize_zeroed(&mut scratch.packed, count * bits_per_page / 8);
                 let skip = (chunk.pages.start * bits_per_page / 8) as u64;
                 archive.read_slice(packed, skip, &mut scratch.packed)?;
-                resize_zeroed(&mut scratch.fields, count * meta.page_size);
-                bits::unpack_into(&scratch.packed, meta.bits, &mut scratch.fields)?;
+                if lookup == Lookup::Scalar {
+                    resize_zeroed(&mut scratch.fields, count * meta.page_size);
+                    bits::unpack_into(&scratch.packed, meta.bits, &mut scratch.fields)?;
+                }
             } else {
                 resize_zeroed(&mut scratch.packed, packed_needed_bytes(meta, packed));
                 archive.read_slice(packed, 0, &mut scratch.packed)?;
@@ -632,6 +685,27 @@ fn decode_page_tensor<E: Element>(
                 for (slot, value) in scratch.table.iter_mut().zip(&scratch.levels) {
                     *slot = E::from_f32(*value);
                 }
+                let base = (page - chunk.pages.start) * meta.page_size;
+                let take = meta
+                    .page_size
+                    .min(meta.numel as usize - page * meta.page_size);
+                let slots = &mut out[base..base + take];
+                #[cfg(target_arch = "x86_64")]
+                if lookup == Lookup::Avx512 {
+                    // SAFETY: `Lookup::for_page` names this path only on a CPU with the
+                    // instructions and for an element of two bytes, and the chunk's stream
+                    // holds every page's bytes from the page's first.
+                    unsafe {
+                        crate::lookup::gather16(
+                            &scratch.table,
+                            curve.num_levels(),
+                            meta.bits,
+                            &scratch.packed[local * bits_per_page / 8..],
+                            slots,
+                        )
+                    };
+                    continue;
+                }
                 // Byte-aligned chunks were unpacked as a whole; otherwise one page at a time.
                 let indices: &[u8] = if byte_aligned {
                     &scratch.fields[local * meta.page_size..][..meta.page_size]
@@ -645,11 +719,7 @@ fn decode_page_tensor<E: Element>(
                     )?;
                     &scratch.fields[..meta.page_size]
                 };
-                let base = (page - chunk.pages.start) * meta.page_size;
-                let take = meta
-                    .page_size
-                    .min(meta.numel as usize - page * meta.page_size);
-                for (slot, &index) in out[base..base + take].iter_mut().zip(indices) {
+                for (slot, &index) in slots.iter_mut().zip(indices) {
                     *slot = scratch.table[(index as usize) & mask];
                 }
             }

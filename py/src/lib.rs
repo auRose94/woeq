@@ -224,6 +224,12 @@ impl PyArchive {
             .collect()
     }
 
+    /// The names among `names` this module cannot decode yet, so that a caller can
+    /// take another path for the whole archive before decoding any of it.
+    fn unsupported(&self, names: Vec<String>) -> Vec<String> {
+        woeq::decode::unsupported(&self.archive, names)
+    }
+
     /// The shape a tensor decodes with.
     fn shape(&self, name: &str) -> PyResult<Vec<u64>> {
         tensor_shape(&self.archive, name).map_err(python_error)

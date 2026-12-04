@@ -6,7 +6,7 @@ description = "Weights over Equations: a Rust decoder for .waeq equation-quantiz
 readme = "README.md"
 license = "MIT"
 authors = ["Rosemary Mercury"]
-rust-version = "1.88"
+rust-version = "1.89"
 keywords = ["llm", "quantization", "pchip", "spline", "inference"]
 categories = ["algorithms", "concurrency", "science"]
 
