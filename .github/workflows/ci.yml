@@ -114,3 +114,31 @@ jobs:
         run: python -m pytest py -v
         env:
           PYTHONPATH: target/python
+
+  # The `hip` feature takes ROCm's hipcc, so nothing of it is built by the jobs above. Here
+  # it is linted and built in an image that has ROCm, on a machine with no GPU to ask: the
+  # kernels compile for the one GPU named, and none of it runs.
+  hip:
+    name: The hip feature builds (ROCm, no GPU)
+    runs-on: ubuntu-latest
+    container:
+      image: rocm/dev-ubuntu-24.04:6.4.4
+    env:
+      WOEQ_HIP_ARCH: gfx1100
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint
+        run: cargo clippy --all-targets --features hip -- -D warnings
+
+      - name: Build the examples
+        run: cargo build --release --features hip --examples
+
+      - name: Build the tests
+        run: cargo test --release --features hip --no-run

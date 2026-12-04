@@ -308,6 +308,9 @@ says will run long: on a GPU that also drives a display, a kernel that outruns t
 driver's hang limit resets the graphics stack. The library itself limits nothing; that
 care is the caller's.
 
+Continuous integration lints and builds the feature in an image that has ROCm, for a GPU
+it names, since its machines have none; nothing of it runs there.
+
 ## A model, from its archive
 
 Behind the same feature, `runner` reads a Qwen2 model from its archive and generates from
