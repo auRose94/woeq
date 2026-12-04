@@ -7,7 +7,9 @@
 // pointers, the compiler made them a dependent load from global memory inside every division
 // of every page, in the one thread that builds the table.
 // For the published pages, eight knots and sixteen levels of 512 elements in 4 bits, a second
-// kernel builds eight tables at once, which keeps a page's cost at three divisions deep.
+// kernel builds eight tables at once, which keeps a page's cost at three divisions deep, and
+// reads a whole page's eight table entries together: read one at a time, each waited for
+// before its product, they held every thread in a chain of waits.
 // All buffers are device pointers; on an APU they are usually mapped host memory.
 
 #include <hip/hip_runtime.h>
@@ -477,10 +479,19 @@ __global__ void __launch_bounds__(THREADS) wq_rows8(const Job* __restrict__ jobs
         group_table(y, knot, job.round_mode, constants, tables[buffer][group]);
         __syncthreads();
 
-        // The product: every thread its eight coordinates of each page.
+        // The product: every thread its eight coordinates of each page. A page that lies whole
+        // in the row has its eight table reads issued together and waited for once; read one
+        // at a time, each waited for before its product, they were a third of a 27B model's
+        // pass. The products are added in the same order either way.
 #pragma unroll
         for (int k = 0; k < CHUNK_PAGES; ++k) {
-            if (k < pages) {
+            if (k < pages && first[k] == 0 && count[k] == PER_THREAD) {
+                float t[PER_THREAD];
+#pragma unroll
+                for (int j = 0; j < PER_THREAD; ++j) t[j] = tables[buffer][k][(u[k] >> (4 * j)) & 15u];
+#pragma unroll
+                for (int j = 0; j < PER_THREAD; ++j) acc += t[j] * xv[k][j];
+            } else if (k < pages) {
                 const float* table = tables[buffer][k];
 #pragma unroll
                 for (int j = 0; j < PER_THREAD; ++j) {

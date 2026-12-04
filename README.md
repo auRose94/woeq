@@ -251,25 +251,30 @@ let y = matmul.output(head)?;
 The levels are the CPU decoder's bits: a block of threads takes a row of a matrix, walks
 its pages and rebuilds each page's level table from its knot values with the same float32
 operations, in the same order. For the published pages (eight knots, sixteen levels, 512
-elements of 4 bits) a second kernel has eight threads build eight tables at once. The
-golden archive checks both against the decoder on the GPU, with every width from 1 to 6
-bits and pages that do not fill whole bytes; pages of 7 and 8 bits, whose 128 and 256
-levels do not fit the tables, are refused.
+elements of 4 bits) a second kernel has eight threads build eight tables at once, and a
+page that lies whole in a row has its eight table reads issued together. The golden
+archive checks both kernels against the decoder on the GPU, with every width from 1 to 6
+bits, pages that do not fill whole bytes and rows that start inside a page; pages of 7 and
+8 bits, whose 128 and 256 levels do not fit the tables, are refused.
 
 | A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
 |---|---:|---:|---:|---:|
-| Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 106 ms | 9.4 tokens/s, 120 GiB/s | 12.6 tokens/s |
-| Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 18.4 ms | 54 tokens/s, 68 GiB/s | 73.7 tokens/s |
+| Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 91 ms | 10.9 tokens/s, 139 GiB/s | 12.6 tokens/s |
+| Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 16.3 ms | 61 tokens/s, 76 GiB/s | 73.7 tokens/s |
 
 That is the weight products of one token, nothing else: no attention, no prefill (several
-columns at once), no sampling. A plain streaming read of this GPU takes 240 GB/s from the
-same file pages, so the kernel, at about half of it, has its access pattern left to work
-on.
+columns at once), no sampling. The example waits for the device after each of its launch
+groups, and on the 27B those gaps are about 16 of the 91 ms. The kernel alone reads at
+about 165 GiB/s there; a plain streaming read of this GPU takes 240 GB/s from the same
+file pages. What is left is the kernel's own instructions, about thirty-five for every
+element where the product is five, and close behind them the input vector, which every
+row reads again through the load pipe.
 
 ```bash
 cargo test --release --features hip                                # the golden archive, on the GPU
 WOEQ_HIP_ARCHIVE=model.waeq cargo test --release --features hip    # and a local archive
 cargo run --release --features hip --example hip_bench -- model.waeq check
+cargo run --release --features hip --example hip_bench -- model.waeq profile dense   # a pass, shape by shape
 cargo run --release --features hip --example hip_bench -- model.waeq dense 5
 cargo run --release --features hip --example hip_bench -- model.waeq moe 5
 ```
