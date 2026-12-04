@@ -74,6 +74,7 @@ unsafe extern "C" {
     pub(crate) fn wq_free_device(memory: *mut c_void) -> i32;
     pub(crate) fn wq_download(host: *mut c_void, dev: *const c_void, bytes: usize) -> i32;
     pub(crate) fn wq_upload(dev: *mut c_void, host: *const c_void, bytes: usize) -> i32;
+    pub(crate) fn wq_upload_async(dev: *mut c_void, host: *const c_void, bytes: usize) -> i32;
     pub(crate) fn wq_run(
         jobs: *const Job,
         prefix: *const i64,

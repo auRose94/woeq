@@ -206,6 +206,27 @@ impl DeviceMemory {
             "uploading to the device",
         )
     }
+
+    /// `values` copied to `offset`, a float offset, left to the stream, in order before what
+    /// is launched on it after. `values` lies in pinned host memory, and nothing writes it
+    /// again until the stream has passed the copy.
+    pub(crate) fn upload_f32s_async(&self, offset: usize, values: &[f32]) -> Result<()> {
+        let at = unsafe {
+            self.pointer
+                .cast::<u8>()
+                .add(offset * std::mem::size_of::<f32>())
+        };
+        ffi::check(
+            unsafe {
+                ffi::wq_upload_async(
+                    at.cast(),
+                    values.as_ptr().cast(),
+                    std::mem::size_of_val(values),
+                )
+            },
+            "uploading to the device",
+        )
+    }
 }
 
 impl Drop for DeviceMemory {

@@ -19,6 +19,24 @@ use super::{COLUMNS, MAX_KNOTS, MAX_LEVELS, TILE_RUNS};
 /// says otherwise.
 const DEFAULT_BATCH_AIM: usize = 24;
 
+/// How far apart, in values, the inputs of two tensors may lie and still go into the device's
+/// memory in one copy: what lies between them is copied as it is, which is what the device
+/// has, a few of a layer's projections wide.
+const STAGE_GAP: usize = 16 * 1024;
+
+/// The copies that carry `spans`, each where a written input lies and where it ends, in the
+/// order they lie: two less than `gap` apart go into one copy, with what lies between them.
+pub(crate) fn staged_runs(spans: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &(from, to) in spans {
+        match runs.last_mut() {
+            Some(last) if from.saturating_sub(last.1) <= gap => last.1 = to,
+            _ => runs.push((from, to)),
+        }
+    }
+    runs
+}
+
 /// The tiles of [COLUMNS] inputs a block of the kernels for a batch takes, so that a launch
 /// has blocks enough: whole tiles, spread over blocks enough to be `aimed` of them, and never
 /// more tiles a block than the `tiles` of the batch.
@@ -131,6 +149,12 @@ pub struct Matmul<'a> {
     /// Every tensor's input, at its offset, in the device's own memory: the kernels read it
     /// faster there than in host memory mapped for them, as a batch's inputs.
     inputs: DeviceMemory,
+    /// The same inputs in pinned host memory, where [Matmul::set_input] writes them, and
+    /// whether each tensor's were written since the launch copied them.
+    staging: Shared,
+    dirty: Vec<bool>,
+    /// Copies of inputs made on the stream and not waited for.
+    copying: usize,
     /// In host memory too, where the kernels write it: the host reads an output where it
     /// lies, with no copy.
     outputs: Shared,
@@ -301,6 +325,10 @@ impl<'a> Matmul<'a> {
                 input as usize * size_of::<f32>() + 64,
                 "allocating the inputs",
             )?,
+            staging: Shared::new(
+                input as usize * size_of::<f32>() + 64,
+                "allocating the staging of the inputs",
+            )?,
             outputs: Shared::new(
                 output as usize * size_of::<f32>() + 64,
                 "allocating the outputs",
@@ -310,6 +338,8 @@ impl<'a> Matmul<'a> {
             batch_inputs_floats: 0,
             batch_outputs_floats: 0,
             batch_aim: DEFAULT_BATCH_AIM * unsafe { ffi::wq_compute_units() }.max(1) as usize,
+            dirty: vec![false; tensors],
+            copying: 0,
             batch: 0,
             set_for: vec![0; tensors],
             batch_stride: 0,
@@ -348,13 +378,13 @@ impl<'a> Matmul<'a> {
         &self.set.tensors
     }
 
-    /// Writes the input of tensor `index`: one value for each of its columns, copied into the
-    /// device's own memory, as [Matmul::set_inputs] copies a batch's and for the reason it
-    /// gives.
+    /// Writes the input of tensor `index`: one value for each of its columns. The next launch
+    /// that takes the tensor copies it into the device's own memory, as [Matmul::set_inputs]
+    /// copies a batch's and for the reason it gives, in one copy with the inputs of the
+    /// launch's other tensors that lie near it.
     ///
     /// Waits first for launches made and not waited for, which read the inputs they were
-    /// given. Panics when there is no such tensor, the values do not number its columns, or
-    /// the device cannot take them.
+    /// given. Panics when there is no such tensor or the values do not number its columns.
     pub fn set_input(&mut self, index: usize, values: &[f32]) {
         let (cols, at) = (
             self.placed[index].cols as usize,
@@ -365,13 +395,42 @@ impl<'a> Matmul<'a> {
             "{cols} values make an input, not {}",
             values.len()
         );
-        if self.queued > 0 {
+        if self.queued > 0 || self.copying > 0 {
             self.wait()
                 .expect("waiting for the launches that read the inputs");
         }
-        self.inputs
-            .upload_f32s(at, values)
-            .expect("uploading an input");
+        self.staging.f32s_at(at, cols).copy_from_slice(values);
+        self.dirty[index] = true;
+    }
+
+    /// Copies into the device's memory the inputs of the tensors of `indices` written since
+    /// the launch that copied them last, left to the stream before them: in the order of
+    /// where they lie, and tensors whose inputs lie within [STAGE_GAP] of each other's in one
+    /// copy.
+    fn upload(&mut self, indices: &[u32]) -> Result<()> {
+        let mut written: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| self.dirty[i as usize])
+            .map(|i| i as usize)
+            .collect();
+        written.sort_unstable_by_key(|&i| self.placed[i].input);
+        let spans: Vec<(usize, usize)> = written
+            .iter()
+            .map(|&index| {
+                let placed = &self.placed[index];
+                (placed.input as usize, (placed.input + placed.cols) as usize)
+            })
+            .collect();
+        for index in written {
+            self.dirty[index] = false;
+        }
+        for (from, to) in staged_runs(&spans, STAGE_GAP) {
+            self.inputs
+                .upload_f32s_async(from, self.staging.f32s_ref(from, to - from))?;
+            self.copying += 1;
+        }
+        Ok(())
     }
 
     /// The inputs a batch holds: what [Matmul::set_inputs] last set, 0 before any.
@@ -712,7 +771,7 @@ impl<'a> Matmul<'a> {
 
     /// Waits until the device has run every launch so far; at once, when none is outstanding.
     pub fn wait(&mut self) -> Result<()> {
-        if self.queued == 0 {
+        if self.queued == 0 && self.copying == 0 {
             return Ok(());
         }
         let mark = self.mark()?;
@@ -729,6 +788,7 @@ impl<'a> Matmul<'a> {
             ffi::check(unsafe { ffi::wq_sync() }, "waiting for the products")?;
         }
         self.queued = 0;
+        self.copying = 0;
         Ok(())
     }
 
@@ -857,6 +917,8 @@ impl<'a> Matmul<'a> {
         if indices.is_empty() {
             return Ok(());
         }
+        // The inputs written since the launch that copied them last, before the kernels.
+        self.upload(indices)?;
         if kernel == Kernel::Tiled {
             let kind = |i: u32| {
                 let t = &self.set.tensors[i as usize];
@@ -1131,6 +1193,26 @@ impl<'a> Matmul<'a> {
 #[cfg(test)]
 mod tests {
     use super::tiles_a_block;
+
+    #[test]
+    fn inputs_that_lie_near_each_other_go_into_the_device_in_one_copy() {
+        use super::staged_runs;
+        // A layer's projections as an archive orders them by name, 1536 values each: down,
+        // gate, k, o, q, up, v. A launch of q, k and v is one copy of the five between.
+        let at = |n: usize| (1536 * n, 1536 * (n + 1));
+        assert_eq!(
+            staged_runs(&[at(2), at(4), at(6)], super::STAGE_GAP),
+            vec![(1536 * 2, 1536 * 7)]
+        );
+        // Far apart: two copies. Next to each other: one, with no gap allowed.
+        let far = 1 << 20;
+        assert_eq!(
+            staged_runs(&[at(0), (far, far + 1536)], super::STAGE_GAP),
+            vec![at(0), (far, far + 1536)]
+        );
+        assert_eq!(staged_runs(&[(0, 4), (4, 8)], 0), vec![(0, 8)]);
+        assert!(staged_runs(&[], super::STAGE_GAP).is_empty());
+    }
 
     #[test]
     fn a_launch_spreads_its_tiles_over_blocks_enough_and_no_further() {

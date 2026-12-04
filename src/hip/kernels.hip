@@ -1346,6 +1346,12 @@ int wq_upload(void* dev, const void* host, size_t bytes) {
     return (int)hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice);
 }
 
+// The same left to the stream, in order before what is launched on it after; `host` is
+// pinned, and nothing writes it again until the stream has passed the copy.
+int wq_upload_async(void* dev, const void* host, size_t bytes) {
+    return (int)hipMemcpyAsync(dev, host, bytes, hipMemcpyHostToDevice, 0);
+}
+
 // The compute units wq_init counted, as HIP counts them; 0 before it.
 int wq_compute_units() {
     hipDeviceProp_t prop{};
