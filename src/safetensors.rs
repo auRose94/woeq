@@ -2,8 +2,11 @@
 //!
 //! What the Python encoder reads of a source: the shapes and dtypes from the headers,
 //! `config.json`, the weights of one tensor at a time. Float16, bfloat16, float32 and
-//! float64 tensors are read; anything else, blockwise float8 among them, is refused by
-//! name, since the Python package dequantizes those and this does not.
+//! float64 tensors are read, and integers and booleans with them, cast as `.float()` casts
+//! them: a 1-D tensor passes through as float16 whatever it held, as in the Python package
+//! (Qwen4 keeps the head offsets of its n-gram embedding as int64). Anything else,
+//! blockwise float8 among them, is refused by name, since the Python package dequantizes
+//! those and this does not.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -22,6 +25,15 @@ pub enum Stored {
     BFloat16,
     Float32,
     Float64,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Bool,
 }
 
 impl Stored {
@@ -31,6 +43,15 @@ impl Stored {
             "BF16" => Ok(Stored::BFloat16),
             "F32" => Ok(Stored::Float32),
             "F64" => Ok(Stored::Float64),
+            "I8" => Ok(Stored::Int8),
+            "I16" => Ok(Stored::Int16),
+            "I32" => Ok(Stored::Int32),
+            "I64" => Ok(Stored::Int64),
+            "U8" => Ok(Stored::UInt8),
+            "U16" => Ok(Stored::UInt16),
+            "U32" => Ok(Stored::UInt32),
+            "U64" => Ok(Stored::UInt64),
+            "BOOL" => Ok(Stored::Bool),
             other => Err(Error::Unsupported(format!(
                 "tensor {tensor:?} is stored as {other}, which this encoder does not read"
             ))),
@@ -41,8 +62,10 @@ impl Stored {
     pub fn size(self) -> usize {
         match self {
             Stored::Float16 | Stored::BFloat16 => 2,
-            Stored::Float32 => 4,
-            Stored::Float64 => 8,
+            Stored::Float32 | Stored::Int32 | Stored::UInt32 => 4,
+            Stored::Float64 | Stored::Int64 | Stored::UInt64 => 8,
+            Stored::Int8 | Stored::UInt8 | Stored::Bool => 1,
+            Stored::Int16 | Stored::UInt16 => 2,
         }
     }
 
@@ -53,6 +76,15 @@ impl Stored {
             Stored::BFloat16 => "bfloat16",
             Stored::Float32 => "float32",
             Stored::Float64 => "float64",
+            Stored::Int8 => "int8",
+            Stored::Int16 => "int16",
+            Stored::Int32 => "int32",
+            Stored::Int64 => "int64",
+            Stored::UInt8 => "uint8",
+            Stored::UInt16 => "uint16",
+            Stored::UInt32 => "uint32",
+            Stored::UInt64 => "uint64",
+            Stored::Bool => "bool",
         }
     }
 
@@ -81,6 +113,58 @@ impl Stored {
                     let b = &bytes[8 * i..][..8];
                     *slot =
                         f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+                }
+            }
+            // Integers round to the nearest float32, as the cast does.
+            Stored::Int8 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = bytes[i] as i8 as f32;
+                }
+            }
+            Stored::Int16 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as f32;
+                }
+            }
+            Stored::Int32 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let b = &bytes[4 * i..][..4];
+                    *slot = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32;
+                }
+            }
+            Stored::Int64 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let b = &bytes[8 * i..][..8];
+                    *slot =
+                        i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+                }
+            }
+            Stored::UInt8 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = bytes[i] as f32;
+                }
+            }
+            Stored::UInt16 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]) as f32;
+                }
+            }
+            Stored::UInt32 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let b = &bytes[4 * i..][..4];
+                    *slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32;
+                }
+            }
+            Stored::UInt64 => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let b = &bytes[8 * i..][..8];
+                    *slot =
+                        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+                }
+            }
+            Stored::Bool => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = f32::from(bytes[i] != 0);
                 }
             }
         }
@@ -279,6 +363,32 @@ fn detect_tied_weights(tensors: &BTreeMap<String, Tensor>, model_config: &Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integers_cast_as_float_like_the_encoder_does() {
+        let values: [i64; 5] = [0, 211, 160_003_584, 1 << 62, -5];
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out = vec![0f32; values.len()];
+        Stored::Int64.to_f32(&bytes, &mut out);
+        let want: [f32; 5] = [0.0, 211.0, 160_003_584.0, (1u64 << 62) as f32, -5.0];
+        assert!(
+            out.iter()
+                .zip(want)
+                .all(|(got, want)| got.to_bits() == want.to_bits()),
+            "{out:?}"
+        );
+        assert_eq!(Stored::Int64.name(), "int64");
+        assert_eq!(Stored::Int64.size(), 8);
+        let mut out = vec![0f32; 3];
+        Stored::Bool.to_f32(&[1, 0, 2], &mut out);
+        assert_eq!(out, [1.0, 0.0, 1.0]);
+        assert_eq!(Stored::UInt8.name(), "uint8");
+        assert_eq!(Stored::UInt8.size(), 1);
+        assert!(matches!(
+            Stored::parse("t", "F8_E4M3"),
+            Err(Error::Unsupported(message)) if message == "tensor \"t\" is stored as F8_E4M3, which this encoder does not read"
+        ));
+    }
 
     #[test]
     fn tied_weights_follow_the_config_and_the_names_present() {

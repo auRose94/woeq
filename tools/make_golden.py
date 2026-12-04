@@ -292,8 +292,9 @@ def tiny_checkpoint() -> int:
 
     Three layers, so that the grouping of a layer's tensors into trajectories has members
     to join; two shapes under one role, which the grouping names apart; a tied embedding;
-    1-D tensors and a scalar, which pass through; pages shorter than a page, one exactly
-    a page long and one that needs padding.
+    1-D tensors and a scalar, which pass through; integer tensors among them, cast to
+    float16 as any 1-D tensor is; pages shorter than a page, one exactly a page long and
+    one that needs padding.
     """
     from safetensors.torch import save_file
 
@@ -321,6 +322,10 @@ def tiny_checkpoint() -> int:
         tensors[f"{tag}.input_layernorm.weight"] = source(16, seed=seed)
     tensors["model.layers.0.self_attn.softmax_offset"] = source(16, seed=240)
     tensors["model.layers.0.mlp.act_scale"] = source(seed=241).reshape(())
+    # Head offsets past what float16 holds, as Qwen4 keeps them; a count; a byte flag.
+    tensors["model.layers.0.ple.heads_offsets"] = torch.tensor([0, 211, 160_003_584, 1 << 62, -5], dtype=torch.int64)
+    tensors["model.layers.0.ple.heads_vocab_sizes"] = torch.tensor([211, 223, 227, 229], dtype=torch.int32)
+    tensors["model.layers.0.ple.flags"] = torch.tensor([0, 1, 2, 255], dtype=torch.uint8)
     save_file(tensors, str(root / "model.safetensors"))
     (root / "config.json").write_text(json.dumps({
         "architectures": ["TinyForCausalLM"], "model_type": "tiny", "hidden_size": 16,
