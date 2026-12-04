@@ -59,11 +59,12 @@ fn main() {
         );
     }
     println!(
-        "{} page tensors on {} curve{}, {} of them in the published pages",
+        "{} page tensors on {} curve{}, {} of them in the published pages, {} in runs of rows that fill whole pages",
         set.tensors.len(),
         set.curves.len(),
         if set.curves.len() == 1 { "" } else { "s" },
         set.tensors.iter().filter(|t| t.published()).count(),
+        set.tensors.iter().filter(|t| t.tiled()).count(),
     );
     let mut matmul =
         Matmul::new(&mapped, &set, archive.payload_start()).expect("place the tensors");
@@ -135,11 +136,12 @@ fn token_indices(set: &PageSet, kind: &str, limit: u32) -> Vec<u32> {
         let layer = layer_of(name);
         let take = match kind {
             // Every page tensor of the text model except the embedding table, which a
-            // token only gathers from, and the convolution, which is not a product.
+            // token only gathers from, and the convolution, which is not a product. Qwen3.5
+            // and 3.8 keep their layers under `language_model`, Qwen2.5 do not.
             "dense" => {
-                (name.starts_with("model.language_model.layers.")
-                    && !name.contains("conv1d")
-                    && layer.unwrap_or(u32::MAX) < limit)
+                let layers = name.starts_with("model.language_model.layers.")
+                    || name.starts_with("model.layers.");
+                (layers && !name.contains("conv1d") && layer.unwrap_or(u32::MAX) < limit)
                     || (name == "lm_head.weight" && limit == u32::MAX)
             }
             // What one token of Flint touches: attention in every layer, the first two
@@ -290,12 +292,12 @@ fn pass(
 
 /// The kernel [Matmul::multiply] gives a tensor.
 fn kernel_of(t: &PageTensor) -> &'static str {
-    if !t.published() {
-        "generic"
-    } else if t.whole_pages() {
+    if t.tiled() {
         "tiled"
-    } else {
+    } else if t.published() {
         "published"
+    } else {
+        "generic"
     }
 }
 

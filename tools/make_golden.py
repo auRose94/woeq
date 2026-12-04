@@ -185,10 +185,23 @@ def small_archive(path: Path) -> dict:
     # rows of two and a half pages: pages that lie whole inside rows that do not start on one
     standalone("wide.weight", source(9, 1280, seed=22), cfg("spline_quantile", bits=4))
     # rows of whole pages, for the kernel that takes eight rows at a time: one page a row, an
-    # even and an odd number of pages, and last runs of fewer than eight rows
+    # even and an odd number of pages, and last runs of fewer than eight rows, at each width
+    # it takes, where from five bits an element can straddle the word a thread reads
     standalone("whole_one.weight", source(20, 512, seed=23), cfg("spline_quantile", bits=4))
     standalone("whole_even.weight", source(9, 1024, seed=24), cfg("spline_quantile", bits=4))
     standalone("whole_odd.weight", source(13, 1536, seed=25), cfg("spline_quantile", bits=4))
+    standalone("whole3_odd.weight", source(13, 1536, seed=26), cfg("spline_quantile", bits=3))
+    standalone("whole5_odd.weight", source(13, 1536, seed=27), cfg("spline_quantile", bits=5))
+    standalone("whole6_one.weight", source(20, 512, seed=28), cfg("spline_quantile", bits=6))
+    standalone("whole6_even.weight", source(9, 1024, seed=29), cfg("spline_quantile", bits=6))
+    standalone("whole6_odd.weight", source(13, 1536, seed=30), cfg("spline_quantile", bits=6))
+    # rows of two and a half pages, which end inside a page: a row and the next fill whole
+    # pages, so the kernel takes the two together, and the page they share holds the end of one
+    # and the start of the other; with last runs of fewer than eight
+    standalone("pair3.weight", source(16, 1280, seed=31), cfg("spline_quantile", bits=3))
+    standalone("pair4.weight", source(20, 768, seed=32), cfg("spline_quantile", bits=4))
+    standalone("pair5.weight", source(24, 1280, seed=33), cfg("spline_quantile", bits=5))
+    standalone("pair6.weight", source(16, 768, seed=34), cfg("spline_quantile", bits=6))
 
     # the older Chebyshev page codec
     standalone("cheb.weight", source(77, 130, seed=20), cfg("quantile_curve", bits=4))

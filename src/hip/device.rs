@@ -156,6 +156,30 @@ impl DeviceMemory {
         Ok(DeviceMemory { pointer })
     }
 
+    /// `count` floats from `offset`, a float offset, set to the value no product gives.
+    pub(crate) fn poison_f32s(&mut self, offset: usize, count: usize) -> Result<()> {
+        self.upload_f32s(offset, &vec![f32::NAN; count])
+    }
+
+    /// `values` to `offset`, a float offset.
+    fn upload_f32s(&self, offset: usize, values: &[f32]) -> Result<()> {
+        let at = unsafe {
+            self.pointer
+                .cast::<u8>()
+                .add(offset * std::mem::size_of::<f32>())
+        };
+        ffi::check(
+            unsafe {
+                ffi::wq_upload(
+                    at.cast(),
+                    values.as_ptr().cast(),
+                    std::mem::size_of_val(values),
+                )
+            },
+            "uploading to the device",
+        )
+    }
+
     /// `count` floats from `offset`, a float offset.
     pub(crate) fn download_f32s(&self, offset: usize, count: usize) -> Result<Vec<f32>> {
         let mut values = vec![0.0f32; count];

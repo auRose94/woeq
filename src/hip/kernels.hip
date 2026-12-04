@@ -10,8 +10,8 @@
 // kernel builds eight tables at once, which keeps a page's cost at three divisions deep, and
 // reads a whole page's eight table entries together: read one at a time, each waited for
 // before its product, they held every thread in a chain of waits.
-// For rows that are whole numbers of pages a third kernel takes eight rows at a time, so the
-// input vector, which every row read again, is read once for the eight.
+// For runs of rows that fill whole pages a third kernel takes eight runs at a time, pages of
+// 3 to 6 bits, so the input vector, which every row read again, is read once for the eight.
 // All buffers are device pointers; on an APU they are usually mapped host memory.
 
 #include <hip/hip_runtime.h>
@@ -29,7 +29,7 @@ constexpr int THREADS = 64;
 constexpr int PER_THREAD = 8;
 constexpr int GROUP = 8;                      // threads that build one page's table, one a knot
 constexpr int CHUNK_PAGES = THREADS / GROUP;  // the pages whose tables a block builds at once
-constexpr int TILE_ROWS = 8;                  // the rows a block of the tiled kernel takes
+constexpr int TILE_RUNS = 8;                  // the runs a block of the tiled kernel takes
 
 struct Curve {
     int knots;
@@ -53,6 +53,7 @@ struct Job {
     int bits;
     int page_size;
     int round_mode;  // 0 float32, 1 float16, 2 bfloat16
+    int row_step;    // the rows a run of the tiled kernel takes: one, or two that fill whole pages
     const Curve* curve;
 };
 
@@ -341,29 +342,36 @@ __device__ __forceinline__ GroupConstants read_group_constants(const Curve& curv
     return c;
 }
 
-// The sixteen levels of one page from its eight knot values, built by a group of eight
-// threads that each hold one knot's value: each takes the slope at its knot, the secants
-// and gaps it lacks from its neighbours, and computes two levels into `out`. Every exchange
-// is a statement of its own in code all eight lanes run: a shuffle only reaches the lanes
-// that take part in it, so one inside a condition reads stale values. The expressions are
-// the generic kernel's, so the values are the same bits.
-__device__ __forceinline__ void group_table(float y, int knot, int round_mode, const GroupConstants& c, float* out) {
+// The slope at one knot of a page, from the eight knot values a group of eight lanes hold,
+// one a lane: the secants and gaps it lacks come from its neighbours. The expressions are the
+// generic kernel's tangents, in its order, so the value is the same bits. Every exchange is a
+// statement of its own in code all eight lanes run: a shuffle only reaches the lanes that
+// take part in it, so one inside a condition reads stale values.
+__device__ __forceinline__ float knot_slope(float y, int knot, float gap, float weight1, float weight2) {
     float y_after = __shfl_down(y, 1, GROUP);
-    float delta = knot < GROUP - 1 ? (y_after - y) / c.gap : 0.0f;
+    float delta = knot < GROUP - 1 ? (y_after - y) / gap : 0.0f;
     float delta_before = __shfl_up(delta, 1, GROUP);
     float delta_after = __shfl_down(delta, 1, GROUP);
     float delta_before2 = __shfl_up(delta, 2, GROUP);
-    float gap_after = __shfl_down(c.gap, 1, GROUP);
-    float gap_before = __shfl_up(c.gap, 1, GROUP);
-    float gap_before2 = __shfl_up(c.gap, 2, GROUP);
+    float gap_after = __shfl_down(gap, 1, GROUP);
+    float gap_before = __shfl_up(gap, 1, GROUP);
+    float gap_before2 = __shfl_up(gap, 2, GROUP);
     float m = 0.0f;
     if (knot == 0) {
-        m = endpoint_rule(c.gap, gap_after, delta, delta_after);
+        m = endpoint_rule(gap, gap_after, delta, delta_after);
     } else if (knot == GROUP - 1) {
         m = endpoint_rule(gap_before, gap_before2, delta_before, delta_before2);
     } else if (delta_before * delta > 0.0f) {
-        m = (c.weight1 + c.weight2) / (c.weight1 / delta_before + c.weight2 / delta);
+        m = (weight1 + weight2) / (weight1 / delta_before + weight2 / delta);
     }
+    return m;
+}
+
+// The sixteen levels of one page from its eight knot values, built by a group of eight
+// threads that each hold one knot's value: each takes the slope at its knot and computes two
+// levels into `out`, the knot values and slopes of its levels' intervals by shuffles.
+__device__ __forceinline__ void group_table(float y, int knot, int round_mode, const GroupConstants& c, float* out) {
+    float m = knot_slope(y, knot, c.gap, c.weight1, c.weight2);
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         int lane = GROUP * (threadIdx.x / GROUP) + c.interval[q];
@@ -520,17 +528,94 @@ __global__ void __launch_bounds__(THREADS) wq_rows8(const Job* __restrict__ jobs
     }
 }
 
-// y = W x for rows made of whole pages, TILE_ROWS rows at a time. One block takes a run of
-// rows and walks their pages together: a thread keeps its eight columns of the input for the
-// whole run, so the input is read once for eight rows, and eight threads a row build that
-// row's table for the page, each from one knot value. A page's tables, one barrier, then its
-// products for the run's rows, during which the next page's knot value and loads are issued,
-// so no page waits for its data. The page loop is unrolled two pages at a time, which keeps
-// every buffer a constant. Each thread adds its products for a row in the generic kernel's
-// order, so the products are the same bits. `prefix` counts runs of rows, and every row of
-// these jobs is a whole number of pages.
+// What a thread needs of the curve for the levels it builds of a page's table: the basis and
+// the interval of each.
+template <int LEVELS>
+struct LevelConstants {
+    float basis[LEVELS][4];
+    int interval[LEVELS];
+};
+
+template <int LEVELS>
+__device__ __forceinline__ LevelConstants<LEVELS> read_level_constants(const Curve& curve, int knot) {
+    LevelConstants<LEVELS> c{};
+#pragma unroll
+    for (int q = 0; q < LEVELS; ++q) {
+        const float* b = curve.basis + 4 * (LEVELS * knot + q);
+        c.basis[q][0] = b[0];
+        c.basis[q][1] = b[1];
+        c.basis[q][2] = b[2];
+        c.basis[q][3] = b[3];
+        c.interval[q] = curve.interval[LEVELS * knot + q];
+    }
+    return c;
+}
+
+// One thread's eight packed coordinates of a page of BITS bits: BITS bytes, the first element
+// in the least significant bits. They are read as a word and, from five bits, what lies after
+// its four bytes: never a byte past the eight elements.
+template <int BITS>
+__device__ __forceinline__ unsigned int coordinates_low(const unsigned char* c) {
+    if constexpr (BITS == 3) {
+        return (unsigned int)c[0] | (unsigned int)c[1] << 8 | (unsigned int)c[2] << 16;
+    } else {
+        return *reinterpret_cast<const unsigned int*>(c);
+    }
+}
+
+template <int BITS>
+__device__ __forceinline__ unsigned int coordinates_high(const unsigned char* c) {
+    // `c` is four bytes into the eight elements.
+    if constexpr (BITS == 5) {
+        return c[0];
+    } else if constexpr (BITS == 6) {
+        return *reinterpret_cast<const unsigned short*>(c);
+    } else {
+        return 0u;
+    }
+}
+
+// Element `j` of those coordinates: its BITS bits. The loop that asks is unrolled, so the
+// shift of each copy is a constant.
+template <int BITS>
+__device__ __forceinline__ unsigned int coordinate_bits(unsigned int low, unsigned int high, int j) {
+    constexpr unsigned int MASK = (1u << BITS) - 1u;
+    if constexpr (BITS * PER_THREAD <= 32) {
+        return (low >> (BITS * j)) & MASK;
+    } else {
+        // Past four bits an element can straddle the word.
+        return (unsigned int)((((unsigned long long)high << 32) | low) >> (BITS * j)) & MASK;
+    }
+}
+
+// y = W x for runs of rows that fill whole pages, TILE_RUNS of them at a time, for pages of
+// BITS bits (3 to 6) on eight knots. A run is STEP rows: one, when the rows are whole pages,
+// or two that together are, a row of two and a half pages and the one after it. One block
+// takes TILE_RUNS such runs and walks their pages together: a thread keeps its eight columns
+// of the input for the whole block, so the input is read once for the eight runs, and eight
+// threads a run build that run's table for the page, each thread the levels over its knot's
+// share of them. Each level is the generic kernel's expression in the knot values and slopes
+// of its interval, which the eight lanes exchange through shared memory: a group is eight
+// lanes of one wave, whose stores its loads follow. A page's tables, one barrier, then its
+// products for the block's runs, during which the next page's knot value and loads are
+// issued, so no page waits for its data. The page loop is unrolled two pages at a time, which
+// keeps every buffer a constant. Each thread adds its products for a row in the generic
+// kernel's order, over the generic kernel's elements, the columns 8 * thread + 512 * k of the
+// row, so the products are the same bits. A row that ends half a page in shares that page
+// with the next row, which is where a run of two rows pays: the generic kernel gives the
+// first row's end there to threads 0 to 31 and the second row's start to the same threads,
+// out of the second half's slots, exchanged through shared memory on that one page; the
+// second row's pages after it lie half a page back in the input. `prefix` counts runs of
+// TILE_RUNS runs, and the host sees that the jobs' rows fill their runs and that all the
+// pages are of one width and step.
+template <int BITS, int STEP>
 __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs,
                                                      const long long* __restrict__ prefix, int njobs) {
+    constexpr int LEVELS = 1 << BITS;
+    constexpr int SHARE = LEVELS / GROUP;  // the levels a thread builds of a page
+    constexpr int WORDS = BITS > 4 ? 2 : 1;  // the words a thread's eight coordinates take
+    static_assert(GROUP * SHARE == LEVELS, "eight threads share a page's levels");
+    static_assert(STEP == 1 || STEP == 2, "a run is a row, or two rows that fill whole pages");
     long long index = (long long)blockIdx.x;
     int lo = 0;
     int hi = njobs - 1;
@@ -544,90 +629,224 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
     const Job job = jobs[lo];
     const Curve curve = *job.curve;
     constexpr long long PAGE = THREADS * PER_THREAD;
-    constexpr long long PAGE_BYTES = PAGE / 2;
-    long long pages = job.cols / PAGE;
-    long long first_row = (index - prefix[lo]) * TILE_ROWS;
-    int rows = (int)min((long long)TILE_ROWS, job.numel / job.cols - first_row);
+    constexpr long long PAGE_BYTES = PAGE * BITS / 8;
+    // The pages a run fills, whole ones; and for a run of two rows, the one where the first
+    // row ends and the second starts: a row is that many pages and half of one.
+    const long long pages = STEP * job.cols / PAGE;
+    const long long half = job.cols / PAGE;
+    long long first = (index - prefix[lo]) * TILE_RUNS;
+    int runs = (int)min((long long)TILE_RUNS, job.numel / job.cols / STEP - first);
     int tid = threadIdx.x;
     int group = tid / GROUP;
     int knot = tid % GROUP;
-    float acc[TILE_ROWS];
-    GroupConstants constants = read_group_constants(curve, knot);
+    float acc[TILE_RUNS][STEP];
+    float gap = knot < GROUP - 1 ? curve.gaps[knot] : 0.0f;
+    float weight1 = 0.0f;
+    float weight2 = 0.0f;
+    if (knot > 0 && knot < GROUP - 1) {
+        weight1 = curve.w1[knot - 1];
+        weight2 = curve.w2[knot - 1];
+    }
+    LevelConstants<SHARE> share = read_level_constants<SHARE>(curve, knot);
 
-    // This thread's coordinates in every row's page, its columns of the input, and the knot
-    // values of its row's pages.
-    unsigned row_bytes = (unsigned)(pages * PAGE_BYTES);
-    const unsigned char* packed = job.packed + first_row * row_bytes + tid * (PER_THREAD / 2);
-    const float4* x4 = reinterpret_cast<const float4*>(job.x) + 2 * tid;
-    const unsigned short* knots = job.knots + (first_row + group) * pages * GROUP;
+    // This thread's coordinates in every run's page, its columns of the input, and the knot
+    // values of its run's pages.
+    unsigned run_bytes = (unsigned)(pages * PAGE_BYTES);
+    const unsigned char* packed = job.packed + first * run_bytes + tid * BITS;
+    const float4* x4 = reinterpret_cast<const float4*>(job.x);
+    const unsigned short* knots = job.knots + (first + group) * pages * GROUP;
 
-    __shared__ float tables[2][TILE_ROWS][2 * GROUP];
-    __shared__ float partial[TILE_ROWS][THREADS / 32];
+    __shared__ float tables[2][TILE_RUNS][LEVELS];
+    __shared__ float partial[TILE_RUNS * STEP][THREADS / 32];
+    __shared__ float seen_y[THREADS / GROUP][GROUP];
+    __shared__ float seen_m[THREADS / GROUP][GROUP];
+    // The coordinates of the page two rows share, each thread's for the thread 32 over.
+    __shared__ unsigned int exchanged[STEP == 2 ? WORDS : 1][STEP == 2 ? TILE_RUNS : 1][THREADS];
+    // The second row's first columns, which on the page two rows share the threads of the
+    // first half multiply.
+    float head[STEP == 2 ? PER_THREAD : 1];
 #pragma unroll
-    for (int r = 0; r < TILE_ROWS; ++r) acc[r] = 0.0f;
+    for (int r = 0; r < TILE_RUNS; ++r)
+#pragma unroll
+        for (int s = 0; s < STEP; ++s) acc[r][s] = 0.0f;
 
-    auto issue = [&](long long page, float (&xv)[PER_THREAD], unsigned int (&u)[TILE_ROWS]) {
-        float4 a = x4[page * (PAGE / 4)];
-        float4 b = x4[page * (PAGE / 4) + 1];
-        xv[0] = a.x;
-        xv[1] = a.y;
-        xv[2] = a.z;
-        xv[3] = a.w;
-        xv[4] = b.x;
-        xv[5] = b.y;
-        xv[6] = b.z;
-        xv[7] = b.w;
+    auto table_of = [&](float y, float* out) {
+        float m = knot_slope(y, knot, gap, weight1, weight2);
+        seen_y[group][knot] = y;
+        seen_m[group][knot] = m;
+#pragma unroll
+        for (int q = 0; q < SHARE; ++q) {
+            int i = share.interval[q];
+            float value = ((share.basis[q][0] * seen_y[group][i] + share.basis[q][1] * seen_m[group][i]) +
+                           share.basis[q][2] * seen_y[group][i + 1]) +
+                          share.basis[q][3] * seen_m[group][i + 1];
+            out[SHARE * knot + q] = round_level(value, job.round_mode);
+        }
+    };
+    // One thread's eight packed coordinates of a page of every run, and its eight columns of
+    // the input on it. For a run of two rows a thread's columns are the first row's up to the
+    // page the rows share and the second row's from half a page into it, and on that page the
+    // threads of the first half also read the second row's first columns.
+    auto issue = [&](long long page, float (&xv)[PER_THREAD], unsigned int (&low)[TILE_RUNS],
+                     unsigned int (&high)[TILE_RUNS]) {
+        // The second row's columns: half a page after the start of the page after the shared one.
+        const long long at =
+            STEP == 2 && page > half ? (page - half) * PAGE - PAGE / 2 + tid * PER_THREAD
+                                    : page * PAGE + tid * PER_THREAD;
+        if (STEP == 1 || page != half || tid < THREADS / 2) {
+            float4 a = x4[at / 4];
+            float4 b = x4[at / 4 + 1];
+            xv[0] = a.x;
+            xv[1] = a.y;
+            xv[2] = a.z;
+            xv[3] = a.w;
+            xv[4] = b.x;
+            xv[5] = b.y;
+            xv[6] = b.z;
+            xv[7] = b.w;
+        }
+        if constexpr (STEP == 2) {
+            if (page == half && tid < THREADS / 2) {
+                float4 a = x4[tid * PER_THREAD / 4];
+                float4 b = x4[tid * PER_THREAD / 4 + 1];
+                head[0] = a.x;
+                head[1] = a.y;
+                head[2] = a.z;
+                head[3] = a.w;
+                head[4] = b.x;
+                head[5] = b.y;
+                head[6] = b.z;
+                head[7] = b.w;
+            }
+        }
         const unsigned char* coordinates = packed + page * PAGE_BYTES;
 #pragma unroll
-        for (int r = 0; r < TILE_ROWS; ++r)
-            if (r < rows) u[r] = *reinterpret_cast<const unsigned int*>(coordinates + r * row_bytes);
+        for (int r = 0; r < TILE_RUNS; ++r) {
+            if (r < runs) {
+                const unsigned char* c = coordinates + r * run_bytes;
+                low[r] = coordinates_low<BITS>(c);
+                if constexpr (BITS > 4) high[r] = coordinates_high<BITS>(c + 4);
+            }
+        }
     };
     auto knot_at = [&](long long page) {
-        return page < pages && group < rows
+        return page < pages && group < runs
                    ? __half2float(*reinterpret_cast<const __half*>(&knots[page * GROUP + knot]))
                    : 0.0f;
     };
-    // One page: the run's tables for it, then its products for the run's rows, while the next
-    // page's knot value and loads are issued. Returns that knot value.
-    auto page_of = [&](long long page, float (&table)[TILE_ROWS][2 * GROUP], float y,
-                       float (&xv)[PER_THREAD], unsigned int (&u)[TILE_ROWS],
-                       float (&x_next)[PER_THREAD], unsigned int (&u_next)[TILE_ROWS]) {
-        group_table(y, knot, job.round_mode, constants, table[group]);
+    // One page: the block's tables for it, then its products for the block's runs, while the
+    // next page's knot value and loads are issued. Returns that knot value.
+    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], float y,
+                       float (&xv)[PER_THREAD], unsigned int (&low)[TILE_RUNS],
+                       unsigned int (&high)[TILE_RUNS], float (&x_next)[PER_THREAD],
+                       unsigned int (&low_next)[TILE_RUNS], unsigned int (&high_next)[TILE_RUNS]) {
+        if constexpr (STEP == 2) {
+            // On the page the rows share, the second row's start lies in the second half's
+            // slots, which the first half's threads multiply.
+            if (page == half) {
+#pragma unroll
+                for (int r = 0; r < TILE_RUNS; ++r) {
+                    if (r < runs) {
+                        exchanged[0][r][tid] = low[r];
+                        if constexpr (BITS > 4) exchanged[1][r][tid] = high[r];
+                    }
+                }
+            }
+        }
+        table_of(y, table[group]);
         __syncthreads();
         float y_next = knot_at(page + 1);
-        if (page + 1 < pages) issue(page + 1, x_next, u_next);
+        if (page + 1 < pages) issue(page + 1, x_next, low_next, high_next);
+        // The first row of a run takes a thread's own slots on every page up to the shared
+        // one, where only the first half of the block holds elements of it.
+        if (STEP == 1 || page < half || (page == half && tid < THREADS / 2)) {
 #pragma unroll
-        for (int r = 0; r < TILE_ROWS; ++r) {
-            if (r < rows) {
-                float t[PER_THREAD];
+            for (int r = 0; r < TILE_RUNS; ++r) {
+                if (r < runs) {
+                    float t[PER_THREAD];
 #pragma unroll
-                for (int j = 0; j < PER_THREAD; ++j) t[j] = table[r][(u[r] >> (4 * j)) & 15u];
+                    for (int j = 0; j < PER_THREAD; ++j)
+                        t[j] = table[r][coordinate_bits<BITS>(low[r], high[r], j)];
 #pragma unroll
-                for (int j = 0; j < PER_THREAD; ++j) acc[r] += t[j] * xv[j];
+                    for (int j = 0; j < PER_THREAD; ++j) acc[r][0] += t[j] * xv[j];
+                }
+            }
+        }
+        if constexpr (STEP == 2) {
+            // The second row takes the pages after the shared one, a thread's own slots, and
+            // on that page the second half's slots, all by the first half of the block.
+            auto second = [&]() {
+#pragma unroll
+                for (int r = 0; r < TILE_RUNS; ++r) {
+                    if (r < runs) {
+                        unsigned int cl = low[r];
+                        unsigned int ch = high[r];
+                        if (page == half) {
+                            cl = exchanged[0][r][tid + THREADS / 2];
+                            if constexpr (BITS > 4) ch = exchanged[1][r][tid + THREADS / 2];
+                        }
+                        float t[PER_THREAD];
+#pragma unroll
+                        for (int j = 0; j < PER_THREAD; ++j)
+                            t[j] = table[r][coordinate_bits<BITS>(cl, ch, j)];
+#pragma unroll
+                        for (int j = 0; j < PER_THREAD; ++j) acc[r][1] += t[j] * xv[j];
+                    }
+                }
+            };
+            if (page > half || (page == half && tid < THREADS / 2)) {
+                if (page == half) {
+                    // The second row's first columns stand in for the first row's last.
+#pragma unroll
+                    for (int j = 0; j < PER_THREAD; ++j) xv[j] = head[j];
+                }
+                second();
             }
         }
         return y_next;
     };
 
     float xv[2][PER_THREAD];
-    unsigned int u[2][TILE_ROWS];
-    if (pages > 0) issue(0, xv[0], u[0]);
+    unsigned int low[2][TILE_RUNS];
+    unsigned int high[2][TILE_RUNS];
+    if (pages > 0) issue(0, xv[0], low[0], high[0]);
     float y = knot_at(0);
     for (long long page = 0; page + 1 < pages; page += 2) {
-        float y_next = page_of(page, tables[0], y, xv[0], u[0], xv[1], u[1]);
-        y = page_of(page + 1, tables[1], y_next, xv[1], u[1], xv[0], u[0]);
+        float y_next = page_of(page, tables[0], y, xv[0], low[0], high[0], xv[1], low[1], high[1]);
+        y = page_of(page + 1, tables[1], y_next, xv[1], low[1], high[1], xv[0], low[0], high[0]);
     }
-    if (pages & 1) page_of(pages - 1, tables[0], y, xv[0], u[0], xv[1], u[1]);
+    if (pages & 1) {
+        page_of(pages - 1, tables[0], y, xv[0], low[0], high[0], xv[1], low[1], high[1]);
+    }
 
 #pragma unroll
-    for (int r = 0; r < TILE_ROWS; ++r) {
-        if (r < rows) {
-            float wave = wave_sum(acc[r]);
-            if ((tid & (warpSize - 1)) == 0) partial[r][tid / warpSize] = wave;
+    for (int r = 0; r < TILE_RUNS; ++r) {
+        if (r < runs) {
+#pragma unroll
+            for (int s = 0; s < STEP; ++s) {
+                float wave = wave_sum(acc[r][s]);
+                if ((tid & (warpSize - 1)) == 0) partial[r * STEP + s][tid / warpSize] = wave;
+            }
         }
     }
     __syncthreads();
-    if (tid < rows) job.y[first_row + tid] = partial[tid][0] + partial[tid][1];
+    if (tid < TILE_RUNS * STEP && tid / STEP < runs)
+        job.y[(first + tid / STEP) * STEP + tid % STEP] = partial[tid][0] + partial[tid][1];
+}
+
+// Launches it for the jobs' length of run. 0, or an error when there is no such kernel.
+template <int BITS>
+static int launch_tiles(const Job* jobs, const long long* prefix, int njobs, dim3 grid, dim3 block) {
+    switch (jobs[0].row_step) {
+        case 1:
+            wq_tiles<BITS, 1><<<grid, block, 0, 0>>>(jobs, prefix, njobs);
+            return 0;
+        case 2:
+            wq_tiles<BITS, 2><<<grid, block, 0, 0>>>(jobs, prefix, njobs);
+            return 0;
+        default:
+            return (int)hipErrorInvalidValue;
+    }
 }
 
 extern "C" {
@@ -687,11 +906,15 @@ int wq_download(void* host, const void* dev, size_t bytes) {
     return (int)hipMemcpy(host, dev, bytes, hipMemcpyDeviceToHost);
 }
 
+int wq_upload(void* dev, const void* host, size_t bytes) {
+    return (int)hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice);
+}
+
 // The product and the dense decode, as the jobs at `jobs` say. Mode 0 is the generic
 // product, one block a row over `blocks` rows; mode 1 the dense decode of the jobs' pages,
 // one block a page over `blocks` pages; mode 2 the product for the published pages, one
-// block a row; mode 3 that for rows of whole pages, one block a run of rows. `prefix` holds
-// the block count before each job.
+// block a row; mode 3 that for runs of rows that fill whole pages, one block a run of TILE_RUNS
+// runs, for pages of 3 to 6 bits. `prefix` holds the block count before each job.
 int wq_run(const Job* jobs, const long long* prefix, int njobs, long long blocks, int mode) {
     if (blocks <= 0) return 0;
     dim3 grid((unsigned int)blocks), block(THREADS);
@@ -703,7 +926,25 @@ int wq_run(const Job* jobs, const long long* prefix, int njobs, long long blocks
             wq_rows8<<<grid, block, 0, 0>>>(jobs, prefix, njobs);
             break;
         case 3:
-            wq_tiles<<<grid, block, 0, 0>>>(jobs, prefix, njobs);
+            // Every job of the launch is of one width and step, which the host makes sure of.
+            int code;
+            switch (jobs[0].bits) {
+                case 3:
+                    code = launch_tiles<3>(jobs, prefix, njobs, grid, block);
+                    break;
+                case 4:
+                    code = launch_tiles<4>(jobs, prefix, njobs, grid, block);
+                    break;
+                case 5:
+                    code = launch_tiles<5>(jobs, prefix, njobs, grid, block);
+                    break;
+                case 6:
+                    code = launch_tiles<6>(jobs, prefix, njobs, grid, block);
+                    break;
+                default:
+                    return (int)hipErrorInvalidValue;
+            }
+            if (code != 0) return code;
             break;
         default:
             wq_rows<<<grid, block, 0, 0>>>(jobs, prefix, njobs);

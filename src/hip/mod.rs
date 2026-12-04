@@ -7,8 +7,9 @@
 //! level table from its knot values with the same float32 operations as the CPU decoder, so
 //! the levels are the same bits. For the published pages (eight knots, sixteen levels, 512
 //! elements of 4 bits) a second kernel has eight threads build eight tables at once, and for
-//! rows that are whole numbers of pages a third takes eight rows at a time, reading the input
-//! once for the eight. [Matmul] gives every tensor the last kernel it may take.
+//! runs of rows that fill whole pages, of 3 to 6 bits, a third takes eight runs at a time,
+//! reading the input once for the eight. [Matmul] gives every tensor the one kernel that takes
+//! it.
 //!
 //! ```no_run
 //! use woeq::container::Archive;
@@ -41,9 +42,8 @@ pub const MAX_KNOTS: usize = 16;
 /// The levels the kernels' tables take, the pages of 6 bits. A tensor on a curve of more
 /// is refused; `kernels.hip` has the same number.
 pub const MAX_LEVELS: usize = 64;
-/// The rows a block of the kernel for rows of whole pages takes at a time; `kernels.hip` has
-/// the same number.
-pub const TILE_ROWS: u64 = 8;
+/// The runs a block of the kernel for runs of rows takes at a time.
+pub use crate::pages::TILE_RUNS;
 
 mod check;
 mod device;

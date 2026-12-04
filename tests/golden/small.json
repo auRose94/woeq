@@ -1,5 +1,5 @@
 {
- "payload_sha256": "7a3005b974ce3c00322278f5cbc984960302d6b9e9cd80e6daf5289182fea7a9",
+ "payload_sha256": "9b96e24e8a63dbe0d669ffa8ed9386ea0a3fbcb910a84b61a3e0681184060f5e",
  "tensors": {
   "norm.weight": {
    "float32": {
@@ -411,6 +411,213 @@
     "shape": [
      13,
      1536
+    ]
+   }
+  },
+  "whole3_odd.weight": {
+   "float32": {
+    "sha256": "3a1c581ce2b10c6325f691d9134e8fd25e1fcb225711a831fd7ec6e607baf244",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "bfloat16": {
+    "sha256": "73a9c5120e4ff5b4e14bdeb0be274fa9e885c152e2ecc103e2c386663d345053",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "float16": {
+    "sha256": "3ab5e2f09340675aa0808728497992943445ede9437dbf2e9ddeff8e08dfdf24",
+    "shape": [
+     13,
+     1536
+    ]
+   }
+  },
+  "whole5_odd.weight": {
+   "float32": {
+    "sha256": "8f0ba09e8f078c2b5714687b01a012e5e891f305d74fcc3f80491d4523c60f72",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "bfloat16": {
+    "sha256": "171b813142b639bf573fbebb0aeacf66d5ff3149f0edbd6a2c34b7bd59fbbf9c",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "float16": {
+    "sha256": "14032b368af11180aa42bc8ab39fa470266fd0294c7554ab555f24758a11241b",
+    "shape": [
+     13,
+     1536
+    ]
+   }
+  },
+  "whole6_one.weight": {
+   "float32": {
+    "sha256": "2873264c10040a5f5953c11f2a92101a057192a148cb8ef385d20917a5c4e91a",
+    "shape": [
+     20,
+     512
+    ]
+   },
+   "bfloat16": {
+    "sha256": "7c3692a9819da5e9980b05bc5acd1036376ea6d45531957921f65292b174abe4",
+    "shape": [
+     20,
+     512
+    ]
+   },
+   "float16": {
+    "sha256": "86e629cd344e677d9dc02fdeb8b95b86fa02be65ad63fb479e664dc16da0744d",
+    "shape": [
+     20,
+     512
+    ]
+   }
+  },
+  "whole6_even.weight": {
+   "float32": {
+    "sha256": "896ef9198c4a424fa131bb21886a78545351e64046d37ed4806d39958ce51fed",
+    "shape": [
+     9,
+     1024
+    ]
+   },
+   "bfloat16": {
+    "sha256": "000a179f0bdb6594b8478d4c4735fbb30e7f534a9b01929e3c3af44d479a9013",
+    "shape": [
+     9,
+     1024
+    ]
+   },
+   "float16": {
+    "sha256": "3ff6c2009fedd54423a40eab8ed41da932202ffda7adf6d7e70b757a53d4bc5f",
+    "shape": [
+     9,
+     1024
+    ]
+   }
+  },
+  "whole6_odd.weight": {
+   "float32": {
+    "sha256": "48c0e7af38647884ee273feb9436d54554a7725b7c955fc33c36f570229e2c57",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "bfloat16": {
+    "sha256": "71d960e8077954d71fa0aacf74ca62cf14cc7303d175dae91b09cb89e2526dc5",
+    "shape": [
+     13,
+     1536
+    ]
+   },
+   "float16": {
+    "sha256": "823062f58bd4ad431183eb3a0ae60c62c289c98b8fd6fad5a2ac2e7f66613d97",
+    "shape": [
+     13,
+     1536
+    ]
+   }
+  },
+  "pair3.weight": {
+   "float32": {
+    "sha256": "621c6422367cc94c2cfef07b5d3262e23ae4c6fdfe5bb4c1c6c3162b900fec2d",
+    "shape": [
+     16,
+     1280
+    ]
+   },
+   "bfloat16": {
+    "sha256": "c1675e55a5ad78110214bfb0099cefbf318d1c10d1ea474d371260f3500ada8c",
+    "shape": [
+     16,
+     1280
+    ]
+   },
+   "float16": {
+    "sha256": "c17d68de15dfb415c6cc92052f9cae07f3a4ce89dd3bdcf699be95766913df84",
+    "shape": [
+     16,
+     1280
+    ]
+   }
+  },
+  "pair4.weight": {
+   "float32": {
+    "sha256": "6459a9b9ba9dd1ea4decaaa7e8a4d0de54b8c0154067c15901c3ca58c95123cc",
+    "shape": [
+     20,
+     768
+    ]
+   },
+   "bfloat16": {
+    "sha256": "da11a8fd57cf332e7b32f8ed55075f681c91270fb11552a1cea5d967fb45807b",
+    "shape": [
+     20,
+     768
+    ]
+   },
+   "float16": {
+    "sha256": "9c8135dc82a64071b16706246b8b7a43221af59d214223fc372d12b5dbd678f2",
+    "shape": [
+     20,
+     768
+    ]
+   }
+  },
+  "pair5.weight": {
+   "float32": {
+    "sha256": "447de09e22109ab529dc246a591ba86456b0799eb0fd85aad18ab60971796052",
+    "shape": [
+     24,
+     1280
+    ]
+   },
+   "bfloat16": {
+    "sha256": "c349e5f800446b9a1659749fb6020afdfe9f0d39c8acdc68cb8eccceb4d7ed57",
+    "shape": [
+     24,
+     1280
+    ]
+   },
+   "float16": {
+    "sha256": "9e1ba89bb010fa7daccc5f96da14b53edd8e94d487c0f0f257e54e3c8f964b9b",
+    "shape": [
+     24,
+     1280
+    ]
+   }
+  },
+  "pair6.weight": {
+   "float32": {
+    "sha256": "04d2c8c635809791f400fe66041f213bfb6a83b1d34571a2daf7a9241acb3022",
+    "shape": [
+     16,
+     768
+    ]
+   },
+   "bfloat16": {
+    "sha256": "2fd4e553d059a08d15e2cb5840a6ca6d4f536e369ef11be9f42f64690ae75141",
+    "shape": [
+     16,
+     768
+    ]
+   },
+   "float16": {
+    "sha256": "26daaedf3c2ddaedaf8ffdaea56a8b309775da3e589e218ed0812f95dafe1a3e",
+    "shape": [
+     16,
+     768
     ]
    }
   },

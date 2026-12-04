@@ -11,7 +11,8 @@ pub(crate) const ROWS: i32 = 0;
 pub(crate) const PAGES: i32 = 1;
 /// The product for the published pages: one block a row, over the jobs' rows.
 pub(crate) const PUBLISHED: i32 = 2;
-/// The product for rows of whole pages: one block a run of rows, over the jobs' runs.
+/// The product for runs of rows that fill whole pages: one block a run of runs, over the
+/// jobs' runs of runs.
 pub(crate) const TILES: i32 = 3;
 
 /// What every page of a tensor shares about its curve, as the kernels read it.
@@ -43,6 +44,8 @@ pub(crate) struct Job {
     pub(crate) bits: i32,
     pub(crate) page_size: i32,
     pub(crate) round_mode: i32,
+    /// The rows a run of the tiled kernel takes.
+    pub(crate) row_step: i32,
     pub(crate) curve: *const Curve,
 }
 
@@ -73,6 +76,7 @@ unsafe extern "C" {
         mode: i32,
     ) -> i32;
     pub(crate) fn wq_table(jobs: *const Job, page: i64, out: *mut f32) -> i32;
+    pub(crate) fn wq_upload(dev: *mut c_void, host: *const c_void, bytes: usize) -> i32;
     pub(crate) fn wq_sync() -> i32;
     pub(crate) fn wq_error_string(code: i32) -> *const c_char;
 }

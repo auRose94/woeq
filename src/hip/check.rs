@@ -126,6 +126,27 @@ fn page_levels(archive: &Archive, tensor: &PageTensor, curve: &PageCurve) -> Res
     Ok(levels)
 }
 
+/// The larger of two errors, a not-a-number over any number: a maximum would pass it over.
+fn worse(error: f64, other: f64) -> f64 {
+    if other.is_nan() || other > error {
+        other
+    } else {
+        error
+    }
+}
+
+/// The first six rows at which two products differ, for a run with `WOEQ_HIP_DEBUG` set.
+fn first_differences(a: &[f32], b: &[f32]) -> String {
+    a.iter()
+        .zip(b)
+        .enumerate()
+        .filter(|(_, (x, y))| x.to_bits() != y.to_bits())
+        .map(|(r, (x, y))| format!("{r}: {x:.6e} vs {y:.6e}"))
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn same_bits(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
@@ -138,7 +159,10 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 /// - A product is close to a product of the CPU decoder's weights in double precision.
 /// - On the published pages, the published kernel's product is the generic kernel's bits,
 ///   and its table for the first page is the curve's levels.
-/// - On rows of whole pages, the tiled kernel's product is the generic kernel's bits too.
+/// - On the rows that fill whole pages, in runs of one row or two and at every width the
+///   tiled kernel takes, its product is the generic kernel's bits too.
+/// - No kernel passes on what another left: every product starts from a value no product
+///   gives, so a kernel that leaves part of its output unwritten is caught.
 pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) -> Result<Check> {
     let mut report = Check::default();
     let candidates: Vec<usize> = matmul
@@ -150,14 +174,14 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
         .collect();
     let step = (candidates.len() / sample).max(1);
     for index in candidates.into_iter().step_by(step).take(sample) {
-        let (name, cols, rows, published, whole) = {
+        let (name, cols, rows, published, tiled) = {
             let t = &matmul.tensors()[index];
             (
                 t.name.clone(),
                 t.cols() as usize,
                 t.rows() as usize,
                 t.published(),
-                t.whole_pages(),
+                t.tiled(),
             )
         };
         let input = pattern(cols);
@@ -198,6 +222,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                 _ => weights.clone(),
             };
             let reference = reference_product(&rounded, &input, rows);
+            matmul.poison_output(index)?;
             let started = Instant::now();
             matmul.multiply_with(&[index as u32], dtype, Kernel::Generic)?;
             report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
@@ -205,18 +230,24 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
             let error = generic
                 .iter()
                 .zip(&reference)
-                .fold(0.0f64, |e, (y, w)| e.max((f64::from(*y) - w).abs()));
-            report.worst_product_error =
-                report
-                    .worst_product_error
-                    .max(if scale > 0.0 { error / scale } else { error });
+                .fold(0.0f64, |e, (y, w)| worse(e, (f64::from(*y) - w).abs()));
+            let relative = if scale > 0.0 { error / scale } else { error };
+            report.worst_product_error = worse(report.worst_product_error, relative);
 
-            for (kernel, takes) in [(Kernel::Published, published), (Kernel::Tiled, whole)] {
+            for (kernel, takes) in [(Kernel::Published, published), (Kernel::Tiled, tiled)] {
                 if !takes {
                     continue;
                 }
+                matmul.poison_output(index)?;
                 matmul.multiply_with(&[index as u32], dtype, kernel)?;
-                if !same_bits(&generic, &matmul.output(index)?) {
+                let got = matmul.output(index)?;
+                if !same_bits(&generic, &got) {
+                    if std::env::var_os("WOEQ_HIP_DEBUG").is_some() {
+                        eprintln!(
+                            "  {name} {dtype:?} {kernel:?}: {}",
+                            first_differences(&generic, &got)
+                        );
+                    }
                     report
                         .products
                         .push(format!("{name} as {dtype:?}, {kernel:?}"));

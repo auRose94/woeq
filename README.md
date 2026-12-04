@@ -59,7 +59,7 @@ bfloat16 and float16, numpy's bit layout. It is checked two ways:
   `tools/make_golden.py`): every primitive against the torch op it mirrors, and a small
   archive with a little of everything (all eight bit widths, pages that do not fill
   whole bytes, both page codecs, identity, fitted, mixed-precision and arc-length
-  trajectories). All 56 tensors hash the same in both languages in all four dtypes, on
+  trajectories). All 69 tensors hash the same in both languages in all four dtypes, on
   any number of threads. CI runs this on x86-64 and arm64: the x86-64 runners have AVX2
   and no AVX-512, the arm64 runners NEON, so every run holds those two kernels to the
   loop and decodes the golden files through them. The AVX-512 kernel is held to the loop
@@ -252,24 +252,30 @@ The levels are the CPU decoder's bits: a block of threads takes a row of a matri
 its pages and rebuilds each page's level table from its knot values with the same float32
 operations, in the same order. For the published pages (eight knots, sixteen levels, 512
 elements of 4 bits) a second kernel has eight threads build eight tables at once, and a
-page that lies whole in a row has its eight table reads issued together. For rows that are
-whole pages a third kernel takes eight rows at a time, reading the input vector once for
-the eight. The golden archive checks them against the decoder on the GPU, with every width
-from 1 to 6 bits, pages that do not fill whole bytes, rows that start inside a page and
-rows of one, two and three pages; pages of 7 and 8 bits, whose 128 and 256 levels do not
-fit the tables, are refused. Every kernel's product is the generic kernel's bits.
+page that lies whole in a row has its eight table reads issued together. For runs of rows
+that fill whole pages, pages of 3 to 6 bits, a third kernel takes eight runs at a time,
+reading the input vector once for the eight; a run is a row of whole pages, or two rows
+that together are, a row of two and a half pages and the one after it. The golden archive
+checks them against the decoder on the GPU, with every width from 1 to 6 bits, pages that
+do not fill whole bytes, rows that start inside a page, and runs of one row with one, two
+and three pages and of two rows with two and a half; pages of 7 and 8 bits, whose 128 and
+256 levels do not fit the tables, are refused. Every kernel's product is the generic
+kernel's bits, over the same elements, and before every product the check sets the output
+to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
 
 | A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
 |---|---:|---:|---:|---:|
-| Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 67 ms | 14.8 tokens/s, 188 GiB/s | 12.6 tokens/s |
-| Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 7.3 ms | 138 tokens/s, 171 GiB/s | 73.7 tokens/s |
+| Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 64 ms | 15.5 tokens/s, 197 GiB/s | 12.6 tokens/s |
+| Qwen2.5-1.5B 6-bit: every page tensor of the text model | 0.95 GiB | 5.5 ms | 180 tokens/s, 172 GiB/s | not measured |
+| Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 7.3 ms | 136 tokens/s, 169 GiB/s | 73.7 tokens/s |
 
 That is the weight products of one token, nothing else: no attention, no prefill (several
-columns at once), no sampling, with the token's tensors in one launch. The example's other
-line waits for the device after every launch of a layer, which costs it 3 ms on the 27B and
-4 on Flint. A plain streaming read of this GPU takes 240 GB/s from the same file pages: the
-kernel reads at 200 GB/s on the 27B, so what is left there belongs to the memory, and at
-180 on Flint.
+columns at once), no sampling, with the token's tensors in as few launches as there are
+widths and lengths of run. The example's other line waits for the device after every launch
+of a layer, which costs it 6 ms on the 27B, 4 on Flint and 3 on the 1.5B. A plain streaming
+read of this GPU takes 240 GB/s from the same file pages: the kernel reads at 210 GB/s on
+the 27B, so what is left there belongs to the memory, at 180 on Flint and at 185 on the
+1.5B, whose rows are short, so what each block spends before its first product weighs more.
 
 ```bash
 cargo test --release --features hip                                # the golden archive, on the GPU
