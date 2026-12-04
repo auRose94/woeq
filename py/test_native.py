@@ -56,7 +56,7 @@ def test_the_archive_verifies_and_lists_its_tensors(archive, expected):
     assert sorted(archive.tensor_names()) == sorted(expected)
     assert archive.shape("w4.weight") == [1025]
     assert archive.numel("ident4.0") == 40 * 96
-    assert "56 tensors" in repr(archive)
+    assert f"{len(expected)} tensors" in repr(archive)
 
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
