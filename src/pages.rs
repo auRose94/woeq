@@ -62,6 +62,13 @@ impl PageTensor {
     pub fn published(&self) -> bool {
         self.bits == 4 && self.page_size == 512 && self.knots == 8 && self.cols().is_multiple_of(8)
     }
+
+    /// Whether the kernel that takes several rows at a time may take the tensor on top of
+    /// [published](Self::published): every row is a whole number of pages, so rows can be
+    /// walked together.
+    pub fn whole_pages(&self) -> bool {
+        self.published() && self.cols().is_multiple_of(self.page_size as u64)
+    }
 }
 
 /// Every page-coded tensor of an archive with the curves its pages are evaluated on.

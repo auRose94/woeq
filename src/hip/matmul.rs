@@ -12,8 +12,8 @@ use crate::pages::{PageSet, PageTensor};
 use crate::spline::PageCurve;
 
 use super::device::{DeviceMemory, MappedArchive, Shared};
-use super::ffi::{self, Curve, Job, PAGES, PUBLISHED, ROWS};
-use super::{MAX_KNOTS, MAX_LEVELS};
+use super::ffi::{self, Curve, Job, PAGES, PUBLISHED, ROWS, TILES};
+use super::{MAX_KNOTS, MAX_LEVELS, TILE_ROWS};
 
 /// One tensor's place in the buffers.
 struct Placed {
@@ -26,6 +26,45 @@ struct Placed {
     cols: i64,
     rows: i64,
     pages: i64,
+    /// Runs of [TILE_ROWS] rows, what the tiled kernel's blocks count.
+    tiles: i64,
+}
+
+/// Which of the product kernels a launch takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Kernel {
+    /// One block a row, whatever its pages.
+    Generic,
+    /// One block a row, for the published pages.
+    Published,
+    /// One block a run of [TILE_ROWS] rows, for rows of whole pages.
+    Tiled,
+}
+
+impl Kernel {
+    fn mode(self) -> i32 {
+        match self {
+            Kernel::Generic => ROWS,
+            Kernel::Published => PUBLISHED,
+            Kernel::Tiled => TILES,
+        }
+    }
+
+    /// Whether [Matmul::multiply] gives the tensor this kernel.
+    fn takes(self, tensor: &PageTensor) -> bool {
+        match self {
+            Kernel::Generic => !tensor.published(),
+            Kernel::Tiled => tensor.whole_pages(),
+            Kernel::Published => tensor.published() && !tensor.whole_pages(),
+        }
+    }
+}
+
+/// What the jobs of a launch cover: the blocks each kernel takes.
+struct Counts {
+    pages: i64,
+    rows: i64,
+    tiles: i64,
 }
 
 /// A matrix-vector product from the pages of an archive's tensors, on the device.
@@ -48,6 +87,7 @@ pub struct Matmul<'a> {
     jobs: Shared,
     page_prefix: Shared,
     row_prefix: Shared,
+    tile_prefix: Shared,
 }
 
 impl fmt::Debug for Matmul<'_> {
@@ -90,6 +130,7 @@ impl<'a> Matmul<'a> {
                 cols: tensor.cols() as i64,
                 rows: tensor.rows() as i64,
                 pages: tensor.num_pages as i64,
+                tiles: tensor.rows().div_ceil(TILE_ROWS) as i64,
             });
             // Every input starts on sixteen bytes, for the published kernel's vector loads.
             input += tensor.cols().div_ceil(4) as i64 * 4;
@@ -189,6 +230,10 @@ impl<'a> Matmul<'a> {
                 (set.tensors.len() + 1) * size_of::<i64>() + 64,
                 "allocating the row counts",
             )?,
+            tile_prefix: Shared::new(
+                (set.tensors.len() + 1) * size_of::<i64>() + 64,
+                "allocating the counts of runs",
+            )?,
             set,
         })
     }
@@ -215,16 +260,17 @@ impl<'a> Matmul<'a> {
 
     /// `y = W x` for each tensor of `indices`, its levels rounded to `dtype`, and waits for
     /// the device. Returns the seconds the launches took. Every output is overwritten.
-    /// A tensor goes to the published kernel when it may, else to the generic one.
+    /// A tensor goes to the last kernel that may take it: the generic one, the published
+    /// one, or the one for rows of whole pages.
     pub fn multiply(&mut self, indices: &[u32], dtype: OutDtype) -> Result<f64> {
         let mut seconds = 0.0;
-        for published in [false, true] {
+        for kernel in [Kernel::Generic, Kernel::Tiled, Kernel::Published] {
             let group: Vec<u32> = indices
                 .iter()
                 .copied()
-                .filter(|&i| self.set.tensors[i as usize].published() == published)
+                .filter(|&i| kernel.takes(&self.set.tensors[i as usize]))
                 .collect();
-            seconds += self.multiply_with(&group, dtype, published)?;
+            seconds += self.multiply_with(&group, dtype, kernel)?;
         }
         Ok(seconds)
     }
@@ -241,28 +287,32 @@ impl<'a> Matmul<'a> {
         &self.set.curves[self.set.tensors[index].curve]
     }
 
-    /// [Matmul::multiply] with one kernel for all of `indices`: the published kernel when
-    /// `published`, else the generic one. The check, which compares the two, uses both.
+    /// [Matmul::multiply] with one kernel for all of `indices`. The check, which compares the
+    /// kernels, gives each its own tensors.
     pub(crate) fn multiply_with(
         &mut self,
         indices: &[u32],
         dtype: OutDtype,
-        published: bool,
+        kernel: Kernel,
     ) -> Result<f64> {
         if indices.is_empty() {
             return Ok(0.0);
         }
         let round_mode = ffi::round_mode(dtype)?;
-        let (_, rows) = self.place(indices, round_mode, null_mut());
+        let counts = self.place(indices, round_mode, null_mut());
+        let (prefix, blocks) = match kernel {
+            Kernel::Tiled => (&self.tile_prefix, counts.tiles),
+            _ => (&self.row_prefix, counts.rows),
+        };
         let started = Instant::now();
         ffi::check(
             unsafe {
                 ffi::wq_run(
                     self.jobs.dev.cast::<Job>(),
-                    self.row_prefix.dev.cast::<i64>(),
+                    prefix.dev.cast::<i64>(),
                     indices.len() as i32,
-                    rows,
-                    if published { PUBLISHED } else { ROWS },
+                    blocks,
+                    kernel.mode(),
                 )
             },
             "launching the product",
@@ -281,7 +331,7 @@ impl<'a> Matmul<'a> {
             self.dense_bytes = bytes;
         }
         let round_mode = ffi::round_mode(dtype)?;
-        let (pages, _) = self.place(
+        let counts = self.place(
             &[index as u32],
             round_mode,
             self.dense.pointer.cast::<f32>(),
@@ -292,7 +342,7 @@ impl<'a> Matmul<'a> {
                     self.jobs.dev.cast::<Job>(),
                     self.page_prefix.dev.cast::<i64>(),
                     1,
-                    pages,
+                    counts.pages,
                     PAGES,
                 )
             },
@@ -325,14 +375,19 @@ impl<'a> Matmul<'a> {
     }
 
     /// The jobs of `indices` at the start of the job buffers, with the block count before
-    /// each; `dense` is where a decode writes. Returns the pages and the rows they cover.
-    fn place(&mut self, indices: &[u32], round_mode: i32, dense: *mut f32) -> (i64, i64) {
-        // The two count buffers side by side, borrowed one field at a time.
+    /// each for every kernel; `dense` is where a decode writes.
+    fn place(&mut self, indices: &[u32], round_mode: i32, dense: *mut f32) -> Counts {
+        // The three count buffers side by side, borrowed one field at a time.
         let curve_table = self.curve_table();
-        let (pages_at, rows_at) = (&mut self.page_prefix, &mut self.row_prefix);
+        let (pages_at, rows_at, tiles_at) = (
+            &mut self.page_prefix,
+            &mut self.row_prefix,
+            &mut self.tile_prefix,
+        );
         let page_prefix = pages_at.i64s(indices.len() + 1);
         let row_prefix = rows_at.i64s(indices.len() + 1);
-        let (mut pages, mut rows) = (0i64, 0i64);
+        let tile_prefix = tiles_at.i64s(indices.len() + 1);
+        let (mut pages, mut rows, mut tiles) = (0i64, 0i64, 0i64);
         for (i, &index) in indices.iter().enumerate() {
             let tensor = &self.set.tensors[index as usize];
             let placed = &self.placed[index as usize];
@@ -362,11 +417,14 @@ impl<'a> Matmul<'a> {
             }
             page_prefix[i] = pages;
             row_prefix[i] = rows;
+            tile_prefix[i] = tiles;
             pages += placed.pages;
             rows += placed.rows;
+            tiles += placed.tiles;
         }
         page_prefix[indices.len()] = pages;
         row_prefix[indices.len()] = rows;
-        (pages, rows)
+        tile_prefix[indices.len()] = tiles;
+        Counts { pages, rows, tiles }
     }
 }

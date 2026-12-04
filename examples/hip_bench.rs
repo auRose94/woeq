@@ -288,6 +288,17 @@ fn pass(
     Ok(total)
 }
 
+/// The kernel [Matmul::multiply] gives a tensor.
+fn kernel_of(t: &PageTensor) -> &'static str {
+    if !t.published() {
+        "generic"
+    } else if t.whole_pages() {
+        "tiled"
+    } else {
+        "published"
+    }
+}
+
 /// Times the token's tensors shape by shape, a shape's tensors in planned launches, and
 /// prints the shapes that take the most of the pass.
 fn profile(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64) {
@@ -309,7 +320,7 @@ fn profile(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64) {
         let seconds = times[times.len() / 2];
         total += seconds;
         let elements: u64 = group.iter().map(|&i| set.tensors[i as usize].numel()).sum();
-        lines.push((seconds, elements, rows, cols, group.len(), t.published()));
+        lines.push((seconds, elements, rows, cols, group.len(), kernel_of(t)));
     }
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!(
@@ -318,13 +329,13 @@ fn profile(matmul: &mut Matmul, set: &PageSet, kind: &str, rate: f64) {
         total * 1e3
     );
     println!("      ms   share  G elem/s  kernel    G elements  tensors  pages a row  shape");
-    for (seconds, elements, rows, cols, count, published) in lines.iter().take(22) {
+    for (seconds, elements, rows, cols, count, kernel) in lines.iter().take(22) {
         println!(
-            "{:8.3} {:6.1}% {:9.1}  {:<7} {:12.3} {:8} {:12}  [{rows}, {cols}]",
+            "{:8.3} {:6.1}% {:9.1}  {:<9} {:12.3} {:8} {:12}  [{rows}, {cols}]",
             seconds * 1e3,
             seconds / total * 100.0,
             (*elements as f64) / seconds / 1e9,
-            if *published { "fast" } else { "generic" },
+            kernel,
             *elements as f64 / 1e9,
             count,
             cols.div_ceil(512),

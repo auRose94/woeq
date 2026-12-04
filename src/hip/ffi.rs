@@ -11,6 +11,8 @@ pub(crate) const ROWS: i32 = 0;
 pub(crate) const PAGES: i32 = 1;
 /// The product for the published pages: one block a row, over the jobs' rows.
 pub(crate) const PUBLISHED: i32 = 2;
+/// The product for rows of whole pages: one block a run of rows, over the jobs' runs.
+pub(crate) const TILES: i32 = 3;
 
 /// What every page of a tensor shares about its curve, as the kernels read it.
 #[repr(C)]

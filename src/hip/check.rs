@@ -13,6 +13,7 @@ use crate::spline::PageCurve;
 use crate::tensor::{Tensor, view_ref};
 
 use super::Matmul;
+use super::matmul::Kernel;
 
 /// Tensors up to this many elements take part in a check, so that every launch there is
 /// small whatever the kernel's speed.
@@ -25,7 +26,7 @@ pub struct Check {
     pub tensors: usize,
     /// Tensors whose decode on the GPU differs from the CPU decoder's, with the dtype.
     pub dense: Vec<String>,
-    /// Tensors whose product from the published kernel differs from the generic kernel's.
+    /// Tensors whose product from another kernel differs from the generic kernel's.
     pub products: Vec<String>,
     /// Tensors whose first page's table differs from the curve's levels.
     pub tables: Vec<String>,
@@ -137,6 +138,7 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 /// - A product is close to a product of the CPU decoder's weights in double precision.
 /// - On the published pages, the published kernel's product is the generic kernel's bits,
 ///   and its table for the first page is the curve's levels.
+/// - On rows of whole pages, the tiled kernel's product is the generic kernel's bits too.
 pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) -> Result<Check> {
     let mut report = Check::default();
     let candidates: Vec<usize> = matmul
@@ -148,13 +150,14 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
         .collect();
     let step = (candidates.len() / sample).max(1);
     for index in candidates.into_iter().step_by(step).take(sample) {
-        let (name, cols, rows, published) = {
+        let (name, cols, rows, published, whole) = {
             let t = &matmul.tensors()[index];
             (
                 t.name.clone(),
                 t.cols() as usize,
                 t.rows() as usize,
                 t.published(),
+                t.whole_pages(),
             )
         };
         let input = pattern(cols);
@@ -181,8 +184,8 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
             continue;
         }
 
-        // The products: the generic kernel's against the decoder's weights, and the
-        // published kernel's against the generic kernel's.
+        // The products: the generic kernel's against the decoder's weights, and the other
+        // kernels' against the generic kernel's.
         let scale = reference_product(&weights, &input, rows)
             .iter()
             .fold(0.0f64, |s, v| s.max(v.abs()));
@@ -196,7 +199,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
             };
             let reference = reference_product(&rounded, &input, rows);
             let started = Instant::now();
-            matmul.multiply_with(&[index as u32], dtype, false)?;
+            matmul.multiply_with(&[index as u32], dtype, Kernel::Generic)?;
             report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
             let generic = matmul.output(index)?;
             let error = generic
@@ -208,10 +211,15 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                     .worst_product_error
                     .max(if scale > 0.0 { error / scale } else { error });
 
-            if published {
-                matmul.multiply_with(&[index as u32], dtype, true)?;
+            for (kernel, takes) in [(Kernel::Published, published), (Kernel::Tiled, whole)] {
+                if !takes {
+                    continue;
+                }
+                matmul.multiply_with(&[index as u32], dtype, kernel)?;
                 if !same_bits(&generic, &matmul.output(index)?) {
-                    report.products.push(format!("{name} as {dtype:?}"));
+                    report
+                        .products
+                        .push(format!("{name} as {dtype:?}, {kernel:?}"));
                 }
             }
         }
