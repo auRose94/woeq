@@ -128,7 +128,9 @@ pub struct Latency {
 pub struct Matmul<'a> {
     set: &'a PageSet,
     placed: Vec<Placed>,
-    inputs: Shared,
+    /// Every tensor's input, at its offset, in the device's own memory: the kernels read it
+    /// faster there than in host memory mapped for them, as a batch's inputs.
+    inputs: DeviceMemory,
     /// In host memory too, where the kernels write it: the host reads an output where it
     /// lies, with no copy.
     outputs: Shared,
@@ -295,7 +297,7 @@ impl<'a> Matmul<'a> {
         unsafe { *flag.host.cast::<u32>() = 0 };
         Ok(Matmul {
             placed,
-            inputs: Shared::new(
+            inputs: DeviceMemory::new(
                 input as usize * size_of::<f32>() + 64,
                 "allocating the inputs",
             )?,
@@ -346,10 +348,13 @@ impl<'a> Matmul<'a> {
         &self.set.tensors
     }
 
-    /// Writes the input of tensor `index`: one value for each of its columns.
+    /// Writes the input of tensor `index`: one value for each of its columns, copied into the
+    /// device's own memory, as [Matmul::set_inputs] copies a batch's and for the reason it
+    /// gives.
     ///
     /// Waits first for launches made and not waited for, which read the inputs they were
-    /// given. Panics when there is no such tensor or the values do not number its columns.
+    /// given. Panics when there is no such tensor, the values do not number its columns, or
+    /// the device cannot take them.
     pub fn set_input(&mut self, index: usize, values: &[f32]) {
         let (cols, at) = (
             self.placed[index].cols as usize,
@@ -364,7 +369,9 @@ impl<'a> Matmul<'a> {
             self.wait()
                 .expect("waiting for the launches that read the inputs");
         }
-        self.inputs.f32s(at + cols)[at..].copy_from_slice(values);
+        self.inputs
+            .upload_f32s(at, values)
+            .expect("uploading an input");
     }
 
     /// The inputs a batch holds: what [Matmul::set_inputs] last set, 0 before any.
@@ -1017,7 +1024,7 @@ impl<'a> Matmul<'a> {
     fn job(&self, index: u32, round_mode: i32, dense: *mut f32) -> Job {
         let tensor = &self.set.tensors[index as usize];
         let placed = &self.placed[index as usize];
-        let floats = |at: i64| unsafe { self.inputs.dev.cast::<f32>().add(at as usize) };
+        let floats = |at: i64| unsafe { self.inputs.pointer.cast::<f32>().add(at as usize) };
         Job {
             packed: placed.packed,
             knots: placed.knots,

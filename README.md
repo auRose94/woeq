@@ -347,15 +347,15 @@ cargo run --release --features hip --example hip_run -- model.waeq tokens.txt ou
 On Qwen2.5-1.5B-Instruct at 6 bits (the same GPU) its logits are that runtime's own
 float32 logits to within 7e-5 over a prompt of 112 tokens, with the same first choice at
 every one of them, and its 64 greedy tokens are the 64 that runtime's own generation
-gives. It generates at 73 tokens a second where the runtime, on the same CPU's sixteen
-threads in float32, gives 0.84; the products of a token read in one launch take 4.7 ms in
-the same run, 213 a second. Of the 13.3 ms a token, about 6 ms is a layer's four launches
-each filling with blocks and draining, 2.3 ms the writes of the layers' inputs, and 1 ms
-the CPU's attention and gates at 112 tokens of context. The attention runs on one thread
-and grows with the context.
+gives. It generates at 83 tokens a second where the runtime, on the same CPU's sixteen
+threads in float32, gives 0.84; the products of a token read in one launch take 4.6 ms in
+the same run, 217 a second. Of the 12.1 ms a token, about 8 ms is its 113 launches waited
+for, 2.5 ms the copies of the inputs into the device's memory, 197 of them a token, and the
+rest the CPU's attention, gates and argmax at 112 tokens of context. The attention runs on
+one thread and grows with the context.
 
 The prompt read several at a time takes 0.29 s for 112 tokens, 390 a second, where a token
-at a time takes 1.52 s: of it 0.17 s is the products, 28 ms of them the logits of all 112
+at a time takes 1.30 s: of it 0.17 s is the products, 28 ms of them the logits of all 112
 positions, 0.11 s the CPU's attention, gates and norms, and 15 ms the copies of the inputs
 into the device's memory. The logits are the token at a time's own bits, all 112 positions of
 them, a chunk of 8 or of 112 alike: an input's product in a batch is that input's own, and the

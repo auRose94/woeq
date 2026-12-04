@@ -16,9 +16,8 @@
 // bits as the product of that input alone, and share the work between the inputs: a page's
 // table serves them all, and a thread decodes its eight coordinates once for every input.
 // All buffers are device pointers; on an APU they are usually mapped host memory. The inputs
-// of a batch are the exception, in the device's own memory: the kernels read them again for
-// every tile of columns, and read where the host's memory was mapped for the device they made
-// a prompt's read three times as long.
+// are the exception, in the device's own memory: read where the host's memory was mapped for
+// the device, they made a prompt's read three times as long and a token's 12.2 ms into 13.9.
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
