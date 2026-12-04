@@ -15,6 +15,8 @@ pub enum Error {
     Unsupported(String),
     /// No entry or member carries that name.
     NotFound(String),
+    /// A HIP call failed, or the GPU could not do what was asked of it.
+    Gpu(String),
 }
 
 impl fmt::Display for Error {
@@ -25,6 +27,7 @@ impl fmt::Display for Error {
             Error::Format(msg) => write!(f, "not a readable .waeq archive: {msg}"),
             Error::Unsupported(msg) => write!(f, "not supported by this decoder: {msg}"),
             Error::NotFound(name) => write!(f, "no tensor named {name:?} in the archive"),
+            Error::Gpu(msg) => write!(f, "the GPU could not: {msg}"),
         }
     }
 }

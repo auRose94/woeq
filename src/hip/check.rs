@@ -1,0 +1,229 @@
+//! The kernels against the CPU decoder.
+
+use std::fmt;
+use std::time::Instant;
+
+use crate::container::Archive;
+use crate::convert::{Bf16, F16};
+use crate::decode::{DecodeOptions, decode_named};
+use crate::dtype::OutDtype;
+use crate::error::Result;
+use crate::pages::PageTensor;
+use crate::spline::PageCurve;
+use crate::tensor::{Tensor, view_ref};
+
+use super::Matmul;
+
+/// Tensors up to this many elements take part in a check, so that every launch there is
+/// small whatever the kernel's speed.
+pub const CHECK_LIMIT: u64 = 16 << 20;
+
+/// What a run of [check] found.
+#[derive(Debug, Default)]
+pub struct Check {
+    /// Tensors checked.
+    pub tensors: usize,
+    /// Tensors whose decode on the GPU differs from the CPU decoder's, with the dtype.
+    pub dense: Vec<String>,
+    /// Tensors whose product from the published kernel differs from the generic kernel's.
+    pub products: Vec<String>,
+    /// Tensors whose first page's table differs from the curve's levels.
+    pub tables: Vec<String>,
+    /// The largest error of a product against a product of the CPU decoder's weights in
+    /// double precision, relative to the largest output of its tensor.
+    pub worst_product_error: f64,
+    /// The longest launch, in seconds.
+    pub slowest_launch: f64,
+}
+
+impl Check {
+    /// Whether every value matched: no decode, product or table differs.
+    pub fn is_clean(&self) -> bool {
+        self.dense.is_empty() && self.products.is_empty() && self.tables.is_empty()
+    }
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} tensors checked, {} dense mismatches, {} product mismatches, {} table mismatches, \
+             worst product error relative {:.2e}, slowest launch {:.3} s",
+            self.tensors,
+            self.dense.len(),
+            self.products.len(),
+            self.tables.len(),
+            self.worst_product_error,
+            self.slowest_launch,
+        )?;
+        for name in &self.dense {
+            write!(f, "\n  the decode differs: {name}")?;
+        }
+        for name in &self.products {
+            write!(f, "\n  the product differs: {name}")?;
+        }
+        for name in &self.tables {
+            write!(f, "\n  the table differs: {name}")?;
+        }
+        Ok(())
+    }
+}
+
+/// An input of `cols` values: the same pattern every time, so that a run can be repeated.
+pub fn pattern(cols: usize) -> Vec<f32> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    (0..cols)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 40) as f32 / 16_777_216.0 - 1.0) * 2.0
+        })
+        .collect()
+}
+
+/// The tensor's values as float32.
+fn floats(tensor: &Tensor) -> Vec<f32> {
+    match tensor.dtype {
+        OutDtype::Float32 => view_ref::<f32>(&tensor.data).to_vec(),
+        OutDtype::Float16 => view_ref::<F16>(&tensor.data)
+            .iter()
+            .map(|v| v.to_f32())
+            .collect(),
+        OutDtype::BFloat16 => view_ref::<Bf16>(&tensor.data)
+            .iter()
+            .map(|v| v.to_f32())
+            .collect(),
+        OutDtype::Float64 => view_ref::<f64>(&tensor.data)
+            .iter()
+            .map(|v| *v as f32)
+            .collect(),
+    }
+}
+
+/// `W x` a row at a time in double precision, from weights given as float32.
+fn reference_product(weights: &[f32], input: &[f32], rows: usize) -> Vec<f64> {
+    (0..rows)
+        .map(|r| {
+            weights[r * input.len()..][..input.len()]
+                .iter()
+                .zip(input)
+                .map(|(w, x)| f64::from(*w) * f64::from(*x))
+                .sum()
+        })
+        .collect()
+}
+
+/// The levels of a tensor's first page as the CPU curve gives them.
+fn page_levels(archive: &Archive, tensor: &PageTensor, curve: &PageCurve) -> Result<Vec<f32>> {
+    let mut bytes = vec![0u8; tensor.knots * 2];
+    archive.read_slice(&tensor.y_knots, 0, &mut bytes)?;
+    let knots: Vec<f32> = view_ref::<F16>(&bytes).iter().map(|v| v.to_f32()).collect();
+    let mut work = vec![0.0; 2 * tensor.knots];
+    let mut levels = vec![0.0; curve.num_levels()];
+    curve.level_values(&knots, &mut work, &mut levels)?;
+    Ok(levels)
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Checks the kernels against the CPU decoder on up to `sample` of the tensors of at most
+/// `limit` elements, spread over the set. Every tensor checked gets [pattern] for its
+/// input, so that the products are of something.
+///
+/// - The decode on the GPU is the CPU decoder's bits, in float32, float16 and bfloat16.
+/// - A product is close to a product of the CPU decoder's weights in double precision.
+/// - On the published pages, the published kernel's product is the generic kernel's bits,
+///   and its table for the first page is the curve's levels.
+pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) -> Result<Check> {
+    let mut report = Check::default();
+    let candidates: Vec<usize> = matmul
+        .tensors()
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.numel() <= limit)
+        .map(|(i, _)| i)
+        .collect();
+    let step = (candidates.len() / sample).max(1);
+    for index in candidates.into_iter().step_by(step).take(sample) {
+        let (name, cols, rows, published) = {
+            let t = &matmul.tensors()[index];
+            (
+                t.name.clone(),
+                t.cols() as usize,
+                t.rows() as usize,
+                t.published(),
+            )
+        };
+        let input = pattern(cols);
+        matmul.set_input(index, &input);
+
+        // The decode, against the CPU decoder's bytes.
+        let mut weights = Vec::new();
+        for dtype in [OutDtype::Float32, OutDtype::Float16, OutDtype::BFloat16] {
+            let started = Instant::now();
+            let got = matmul.decode(index, dtype)?;
+            report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
+            let want = floats(&decode_named(archive, &name, &DecodeOptions::new(dtype))?);
+            if same_bits(&got, &want) {
+                if dtype == OutDtype::Float32 {
+                    weights = want;
+                }
+            } else {
+                report.dense.push(format!("{name} as {dtype:?}"));
+            }
+        }
+        if weights.is_empty() {
+            // Nothing on the GPU matches the decoder for this tensor; its products would
+            // only say so again.
+            continue;
+        }
+
+        // The products: the generic kernel's against the decoder's weights, and the
+        // published kernel's against the generic kernel's.
+        let scale = reference_product(&weights, &input, rows)
+            .iter()
+            .fold(0.0f64, |s, v| s.max(v.abs()));
+        for dtype in [OutDtype::Float32, OutDtype::BFloat16] {
+            let rounded: Vec<f32> = match dtype {
+                OutDtype::BFloat16 => weights
+                    .iter()
+                    .map(|w| Bf16::from_f32(*w).to_f32())
+                    .collect(),
+                _ => weights.clone(),
+            };
+            let reference = reference_product(&rounded, &input, rows);
+            let started = Instant::now();
+            matmul.multiply_with(&[index as u32], dtype, false)?;
+            report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
+            let generic = matmul.output(index)?;
+            let error = generic
+                .iter()
+                .zip(&reference)
+                .fold(0.0f64, |e, (y, w)| e.max((f64::from(*y) - w).abs()));
+            report.worst_product_error =
+                report
+                    .worst_product_error
+                    .max(if scale > 0.0 { error / scale } else { error });
+
+            if published {
+                matmul.multiply_with(&[index as u32], dtype, true)?;
+                if !same_bits(&generic, &matmul.output(index)?) {
+                    report.products.push(format!("{name} as {dtype:?}"));
+                }
+            }
+        }
+
+        // The published kernel's table for the first page, against the curve.
+        if published {
+            let levels = page_levels(archive, &matmul.tensors()[index], matmul.curve(index));
+            if !same_bits(&matmul.table(index, 0)?, &levels?) {
+                report.tables.push(name.clone());
+            }
+        }
+        report.tensors += 1;
+    }
+    Ok(report)
+}

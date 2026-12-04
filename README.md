@@ -223,6 +223,62 @@ let options = DecodeOptions::new(OutDtype::BFloat16).with_workers(16);
 let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 ```
 
+## On a GPU
+
+Behind the `hip` feature, a kernel multiplies straight from an archive's pages through
+HIP, ROCm's runtime: the weights never leave their packed form, and the archive is read
+where its file is mapped, with no copy. It takes ROCm's `hipcc` to build, so it is off
+unless asked for; `ROCM_PATH` (else `/opt/rocm`), `HIPCC` and `WOEQ_HIP_ARCH` (the GPUs
+to compile for, else this machine's) say where to find things.
+
+```rust
+use woeq::container::Archive;
+use woeq::dtype::OutDtype;
+use woeq::hip::{Device, Matmul};
+use woeq::pages::page_tensors;
+
+let archive = Archive::open("flint-v1.1-waeq-pchip-4bit.waeq")?;
+let device = Device::new()?;
+let mapped = device.map(archive.path())?;
+let set = page_tensors(&archive)?;
+let mut matmul = Matmul::new(&mapped, &set, archive.payload_start())?;
+let head = set.tensor("lm_head.weight").expect("the tensor is there");
+matmul.set_input(head, &vec![0.5; set.tensors[head].cols() as usize]);
+let seconds = matmul.multiply(&[head as u32], OutDtype::BFloat16)?;
+let y = matmul.output(head)?;
+```
+
+The levels are the CPU decoder's bits: a block of threads takes a row of a matrix, walks
+its pages and rebuilds each page's level table from its knot values with the same float32
+operations, in the same order. For the published pages (eight knots, sixteen levels, 512
+elements of 4 bits) a second kernel has eight threads build eight tables at once. The
+golden archive checks both against the decoder on the GPU, with every width from 1 to 6
+bits and pages that do not fill whole bytes; pages of 7 and 8 bits, whose 128 and 256
+levels do not fit the tables, are refused.
+
+| A token's weights, read in place (a Radeon 8060S, 20 compute units) | Packed | A token | Rate | llama.cpp's ROCm build, IQ4_NL |
+|---|---:|---:|---:|---:|
+| Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 106 ms | 9.4 tokens/s, 120 GiB/s | 12.6 tokens/s |
+| Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 18.4 ms | 54 tokens/s, 68 GiB/s | 73.7 tokens/s |
+
+That is the weight products of one token, nothing else: no attention, no prefill (several
+columns at once), no sampling. A plain streaming read of this GPU takes 240 GB/s from the
+same file pages, so the kernel, at about half of it, has its access pattern left to work
+on.
+
+```bash
+cargo test --release --features hip                                # the golden archive, on the GPU
+WOEQ_HIP_ARCHIVE=model.waeq cargo test --release --features hip    # and a local archive
+cargo run --release --features hip --example hip_bench -- model.waeq check
+cargo run --release --features hip --example hip_bench -- model.waeq dense 5
+cargo run --release --features hip --example hip_bench -- model.waeq moe 5
+```
+
+The example measures the kernel on small matrices first and refuses a launch its rate
+says will run long: on a GPU that also drives a display, a kernel that outruns the
+driver's hang limit resets the graphics stack. The library itself limits nothing; that
+care is the caller's.
+
 ## Layout
 
 | File | Holds |
@@ -235,6 +291,9 @@ let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 | `src/bits.rs`, `src/convert.rs` | bit unpacking; casts that match torch |
 | `src/lookup.rs` | the table lookup of a page's coordinates: AVX-512, AVX2 or NEON where the CPU has them, else one at a time |
 | `src/parallel.rs` | spreading page chunks over threads |
+| `src/pages.rs` | the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place |
+| `src/hip/`, `build.rs` | multiplying from those pages on a GPU through HIP, behind the `hip` feature; `hipcc` compiles the kernels only with it |
+| `examples/hip_bench.rs` | the kernels checked and measured on an archive, with the guard a display's GPU asks for |
 | `src/fit.rs`, `src/spline.rs` | the encoder's page fit: order statistics, Lloyd iterations, the knots; torch's `linspace` |
 | `src/safetensors.rs`, `src/group.rs` | the checkpoint read (header, shards, tied weights); the grouping of a layer's tensors into trajectories |
 | `src/pyjson.rs`, `src/encode.rs` | JSON written as Python writes it, for a manifest that can be patched; the encode pipeline and the archive written in place |

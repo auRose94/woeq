@@ -1,0 +1,358 @@
+//! The HIP kernels checked and measured on an archive, with the care a GPU that also
+//! drives a display asks for: the kernels are measured on small matrices first, and no
+//! launch runs more work than the measured rate says fits in a fraction of a second.
+//!
+//! ```text
+//! cargo run --release --features hip --example hip_bench -- ARCHIVE check [SAMPLE]
+//! cargo run --release --features hip --example hip_bench -- ARCHIVE dense [REPEATS] [LAYERS]
+//! cargo run --release --features hip --example hip_bench -- ARCHIVE moe [REPEATS]
+//! ```
+//!
+//! `dense` takes every page tensor of a text model's layers, what one token reads of a
+//! dense model; `moe` what one token of a mixture-of-experts model touches (Flint's
+//! layout: attention everywhere, the first two layers' dense MLPs, then six of the 256
+//! experts of every other layer with the shared expert and the router).
+
+use std::collections::BTreeMap;
+
+use woeq::container::Archive;
+use woeq::dtype::OutDtype;
+use woeq::hip::{self, CHECK_LIMIT, Device, Matmul, pattern};
+use woeq::pages::{PageSet, PageTensor, page_tensors};
+
+/// Projected time one launch may take.
+const CHUNK_SECONDS: f64 = 0.25;
+/// Projected time the one tensor of a launch may take when it cannot be split.
+const SINGLE_SECONDS: f64 = 2.0;
+/// A launch that runs this long stops the run, before the driver's hang limit.
+const ABORT_SECONDS: f64 = 4.0;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!(
+            "usage: hip_bench ARCHIVE check [SAMPLE] | dense [REPEATS] [LAYERS] | moe [REPEATS]"
+        );
+        std::process::exit(2);
+    }
+    let archive = Archive::open(&args[1]).expect("open the archive");
+    let device = Device::new().expect("a HIP device");
+    println!(
+        "device: {}, {} compute units, wave {}",
+        device.name(),
+        device.compute_units(),
+        device.wave_size()
+    );
+    let mapped = device.map(archive.path()).expect("map the archive");
+    let mut set = page_tensors(&archive).expect("the page tensors");
+    // The kernels' tables take the pages of 6 bits on 16 knots; tensors on wider curves
+    // are left out here, with a word.
+    let before = set.tensors.len();
+    set.tensors.retain(|t| {
+        set.curves[t.curve].num_levels() <= hip::MAX_LEVELS
+            && set.curves[t.curve].knots() <= hip::MAX_KNOTS
+    });
+    if set.tensors.len() < before {
+        println!(
+            "{} tensors left out, on curves beyond the kernels' tables",
+            before - set.tensors.len()
+        );
+    }
+    println!(
+        "{} page tensors on {} curve{}, {} of them in the published pages",
+        set.tensors.len(),
+        set.curves.len(),
+        if set.curves.len() == 1 { "" } else { "s" },
+        set.tensors.iter().filter(|t| t.published()).count(),
+    );
+    let mut matmul =
+        Matmul::new(&mapped, &set, archive.payload_start()).expect("place the tensors");
+    for (index, tensor) in set.tensors.iter().enumerate() {
+        matmul.set_input(index, &pattern(tensor.cols() as usize));
+    }
+    let number = args.get(3).and_then(|n| n.parse::<usize>().ok());
+    match args[2].as_str() {
+        "check" => {
+            let report = hip::check(&archive, &mut matmul, number.unwrap_or(12), CHECK_LIMIT)
+                .expect("the check");
+            println!("{report}");
+            if !report.is_clean() {
+                std::process::exit(1);
+            }
+        }
+        "dense" | "moe" => {
+            let (repeats, limit) = match args.get(4).and_then(|n| n.parse::<u32>().ok()) {
+                Some(layers) => (number.unwrap_or(5), layers),
+                None => (number.unwrap_or(5), u32::MAX),
+            };
+            println!("measuring the kernels on the smallest matrices:");
+            let rate = probe(&mut matmul, &set);
+            println!("levels kept as float32:");
+            bench(
+                &mut matmul,
+                &set,
+                &args[2],
+                repeats,
+                OutDtype::Float32,
+                limit,
+                rate,
+            );
+            println!("levels rounded to bfloat16:");
+            bench(
+                &mut matmul,
+                &set,
+                &args[2],
+                repeats,
+                OutDtype::BFloat16,
+                limit,
+                rate,
+            );
+        }
+        other => {
+            eprintln!("unknown mode {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn layer_of(name: &str) -> Option<u32> {
+    let at = name.find(".layers.")?;
+    let rest = &name[at + 8..];
+    rest[..rest.find('.')?].parse().ok()
+}
+
+/// The tensors one pass multiplies.
+fn token_indices(set: &PageSet, kind: &str, limit: u32) -> Vec<u32> {
+    let mut indices = Vec::new();
+    for (i, t) in set.tensors.iter().enumerate() {
+        let name = t.name.as_str();
+        let layer = layer_of(name);
+        let take = match kind {
+            // Every page tensor of the text model except the embedding table, which a
+            // token only gathers from, and the convolution, which is not a product.
+            "dense" => {
+                (name.starts_with("model.language_model.layers.")
+                    && !name.contains("conv1d")
+                    && layer.unwrap_or(u32::MAX) < limit)
+                    || (name == "lm_head.weight" && limit == u32::MAX)
+            }
+            // What one token of Flint touches: attention in every layer, the first two
+            // layers' dense MLPs, then in the other layers six of the 256 experts with
+            // the shared expert and the router.
+            _ => {
+                let expert = name
+                    .split(".mlp.experts.")
+                    .nth(1)
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|e| e.parse::<u32>().ok());
+                let dense_mlp = name.contains(".mlp.") && !name.contains("experts");
+                let routed = name.contains(".mlp.experts.");
+                let shared = name.contains(".mlp.shared_expert.");
+                let router = name.ends_with(".mlp.gate.weight");
+                let chosen = |expert: u32| {
+                    (expert
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(layer.unwrap_or(0).wrapping_mul(40_503) >> 13)
+                        % 256)
+                        < 6
+                };
+                (dense_mlp && layer.unwrap_or(u32::MAX) < 2)
+                    || ((shared || router) && layer.is_some_and(|l| l >= 2))
+                    || (routed && expert.is_some_and(chosen))
+                    || name.contains(".self_attn.")
+                    || name == "lm_head.weight"
+            }
+        };
+        if take && !name.starts_with("model.visual.") && !name.starts_with("mtp.") {
+            indices.push(i as u32);
+        }
+    }
+    indices
+}
+
+/// Measures the kernels on small matrices of ordinary shape, the smallest first, and
+/// returns a quarter of the fastest rate seen, so that the plan errs towards smaller
+/// launches.
+fn probe(matmul: &mut Matmul, set: &PageSet) -> f64 {
+    let mut ordinary: Vec<u32> = set
+        .tensors
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.cols().is_multiple_of(8) && t.rows() >= 64)
+        .map(|(i, _)| i as u32)
+        .collect();
+    ordinary.sort_by_key(|&i| set.tensors[i as usize].numel());
+    let mut chosen: Vec<u32> = Vec::new();
+    for floor in [0u64, 4 << 20, 32 << 20] {
+        if let Some(&index) = ordinary
+            .iter()
+            .find(|&&i| set.tensors[i as usize].numel() >= floor)
+            && !chosen.contains(&index)
+        {
+            chosen.push(index);
+        }
+    }
+    assert!(
+        !chosen.is_empty(),
+        "no matrix of ordinary shape to measure the kernels on"
+    );
+    let mut fastest = 0.0f64;
+    for index in chosen {
+        let t = &set.tensors[index as usize];
+        matmul
+            .multiply(&[index], OutDtype::Float32)
+            .expect("the probe launch");
+        let seconds = matmul
+            .multiply(&[index], OutDtype::Float32)
+            .expect("the probe launch");
+        assert!(
+            seconds <= ABORT_SECONDS,
+            "the probe launch took {seconds:.2} s: not running anything larger"
+        );
+        let rate = t.numel() as f64 / seconds.max(1e-9);
+        fastest = fastest.max(rate);
+        println!(
+            "  probe {} [{},{}]: {} elements in {:.3} ms, {:.2} G elements/s, {}",
+            t.name,
+            t.rows(),
+            t.cols(),
+            t.numel(),
+            seconds * 1e3,
+            rate / 1e9,
+            if t.published() {
+                "the published kernel"
+            } else {
+                "the generic kernel"
+            },
+        );
+    }
+    fastest / 4.0
+}
+
+/// Splits `indices` into ranges the measured rate projects under `CHUNK_SECONDS`, refusing
+/// a tensor that on its own projects over `SINGLE_SECONDS`.
+fn plan(set: &PageSet, indices: &[u32], rate: f64) -> Result<Vec<(usize, usize)>, String> {
+    let limit = rate * CHUNK_SECONDS;
+    let mut ranges = Vec::new();
+    let (mut start, mut sum) = (0usize, 0u64);
+    for (i, &index) in indices.iter().enumerate() {
+        let numel = set.tensors[index as usize].numel();
+        if numel as f64 > rate * SINGLE_SECONDS {
+            return Err(format!(
+                "{}: {numel} elements project at {:.2} s, over the {SINGLE_SECONDS} s one tensor may take",
+                set.tensors[index as usize].name,
+                numel as f64 / rate
+            ));
+        }
+        if sum as f64 + numel as f64 > limit && i > start {
+            ranges.push((start, i));
+            start = i;
+            sum = 0;
+        }
+        sum += numel;
+    }
+    if start < indices.len() {
+        ranges.push((start, indices.len()));
+    }
+    Ok(ranges)
+}
+
+/// One pass over `indices` in planned launches. A launch that runs far longer than
+/// projected stops the pass.
+fn pass(
+    matmul: &mut Matmul,
+    set: &PageSet,
+    indices: &[u32],
+    rate: f64,
+    dtype: OutDtype,
+) -> Result<f64, String> {
+    let ranges = plan(set, indices, rate)?;
+    let mut total = 0.0;
+    for (a, b) in ranges {
+        let seconds = matmul
+            .multiply(&indices[a..b], dtype)
+            .map_err(|error| error.to_string())?;
+        if seconds > ABORT_SECONDS {
+            return Err(format!(
+                "a launch took {seconds:.2} s, over the {ABORT_SECONDS} s limit; stopping"
+            ));
+        }
+        total += seconds;
+    }
+    Ok(total)
+}
+
+/// Times `repeats` passes of the token's tensors, all in the fewest launches and then one
+/// launch a layer, and prints the median.
+fn bench(
+    matmul: &mut Matmul,
+    set: &PageSet,
+    kind: &str,
+    repeats: usize,
+    dtype: OutDtype,
+    limit: u32,
+    rate: f64,
+) {
+    let indices = token_indices(set, kind, limit);
+    let sum = |select: fn(&PageTensor) -> u64| {
+        indices
+            .iter()
+            .map(|&i| select(&set.tensors[i as usize]))
+            .sum::<u64>()
+    };
+    let (bytes, elements) = (sum(|t| t.bytes()), sum(|t| t.numel()));
+    let mut groups: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
+    for &i in &indices {
+        groups
+            .entry(layer_of(&set.tensors[i as usize].name))
+            .or_default()
+            .push(i);
+    }
+    println!(
+        "{kind}: {} tensors, {:.3} G elements, {:.2} GiB of packed weights, {} groups; projected {:.1} ms a pass",
+        indices.len(),
+        elements as f64 / 1e9,
+        bytes as f64 / 1073741824.0,
+        groups.len(),
+        elements as f64 / rate * 1e3,
+    );
+    for (label, per_layer) in [
+        ("fewest launches", false),
+        ("launches kept inside a layer", true),
+    ] {
+        let mut times = Vec::new();
+        let mut failure = Ok(());
+        for _ in 0..=repeats {
+            let total = if per_layer {
+                groups
+                    .values()
+                    .map(|group| pass(matmul, set, group, rate, dtype))
+                    .collect::<Result<Vec<f64>, String>>()
+                    .map(|parts| parts.iter().sum())
+            } else {
+                pass(matmul, set, &indices, rate, dtype)
+            };
+            match total {
+                Ok(seconds) => times.push(seconds * 1000.0),
+                Err(error) => {
+                    failure = Err(error);
+                    break;
+                }
+            }
+        }
+        if let Err(error) = failure {
+            println!("  {label}: stopped: {error}");
+            continue;
+        }
+        // The first pass warmed the file's pages; what follows is the measurement.
+        times.remove(0);
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median = times[times.len() / 2];
+        println!(
+            "  {label}: median {median:.2} ms a pass, {:.1} tok/s, {:.0} GiB/s, {:.1} G elements/s",
+            1000.0 / median,
+            bytes as f64 / 1073741824.0 / (median / 1000.0),
+            elements as f64 / 1e9 / (median / 1000.0),
+        );
+    }
+}

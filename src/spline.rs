@@ -152,6 +152,24 @@ impl PageCurve {
         self.knots
     }
 
+    /// The gaps between the knots, `knots - 1` of them.
+    pub fn gaps(&self) -> &[f32] {
+        &self.gaps
+    }
+
+    /// The weights of the interior knots' tangents, `knots - 2` pairs: `w1 = 2 h1 + h0`
+    /// and `w2 = h1 + 2 h0` over the gaps `h0`, `h1` at either side of the knot.
+    pub fn tangent_weights(&self) -> (&[f32], &[f32]) {
+        (&self.w1, &self.w2)
+    }
+
+    /// One level's interval and Hermite basis `(h00, h10, h01, h11)`: what combines the
+    /// knot values and the slopes at the interval's two ends into the level's value.
+    pub fn level_basis(&self, level: usize) -> (usize, [f32; 4]) {
+        let b = &self.levels[level];
+        (b.interval, [b.h00, b.h10, b.h01, b.h11])
+    }
+
     /// The Fritsch-Carlson tangents at the knots of one page.
     ///
     /// `work` takes the secant slopes; it needs room for `knots - 1` values.
@@ -293,6 +311,40 @@ mod tests {
             }
         }
         assert!(worst <= 0.0, "a level rose above the next by {worst}");
+    }
+
+    #[test]
+    fn the_parts_of_a_curve_combine_into_its_levels() {
+        // What a backend that evaluates the curve elsewhere needs: the same parts, and they
+        // add up to the levels.
+        let knots = [-1.0f32, -0.5, 0.25, 1.0];
+        let curve = PageCurve::new(&knots, 16).unwrap();
+        assert_eq!(curve.gaps(), &[0.5, 0.75, 0.75]);
+        let (w1, w2) = curve.tangent_weights();
+        assert_eq!(w1.len(), 2);
+        for j in 0..2 {
+            let (h0, h1) = (curve.gaps()[j], curve.gaps()[j + 1]);
+            assert_eq!(w1[j], 2.0 * h1 + h0);
+            assert_eq!(w2[j], h1 + 2.0 * h0);
+        }
+        let y = [0.0f32, 1.0, 0.25, -1.0];
+        let mut work = vec![0.0; 2 * knots.len()];
+        let mut levels = vec![0.0; 16];
+        curve.level_values(&y, &mut work, &mut levels).unwrap();
+        let slopes = &work[..knots.len()];
+        for (level, value) in levels.iter().enumerate() {
+            let (i, [h00, h10, h01, h11]) = curve.level_basis(level);
+            assert!(i < knots.len() - 1, "level {level}");
+            assert_eq!(
+                ((h00 * y[i] + h10 * slopes[i]) + h01 * y[i + 1]) + h11 * slopes[i + 1],
+                *value
+            );
+        }
+        // A curve of one knot has no gaps and no interior tangents, and every level is that knot.
+        let single = PageCurve::new(&[0.5], 4).unwrap();
+        assert!(single.gaps().is_empty());
+        assert!(single.tangent_weights().0.is_empty());
+        assert_eq!(single.level_basis(3), (0, [1.0, 0.0, 0.0, 0.0]));
     }
 
     #[test]

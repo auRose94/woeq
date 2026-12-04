@@ -13,12 +13,24 @@ categories = ["algorithms", "concurrency", "science"]
 [workspace]
 members = ["py"]
 
+[features]
+# Multiply from an archive's pages on a GPU through HIP, the runtime ROCm's compilers
+# target. It takes ROCm's hipcc to build, so it is off unless asked for.
+hip = ["dep:memmap2"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 half = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+# An archive's file mapped and registered for the device, with the hip feature.
+memmap2 = { version = "0.9", optional = true }
+
+[[example]]
+# The kernels measured on an archive: with the feature only, as it takes a GPU.
+name = "hip_bench"
+required-features = ["hip"]
 
 [profile.release]
 lto = "thin"

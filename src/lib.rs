@@ -15,6 +15,8 @@
 //! - [decode]: the codec dispatch that ties them together
 //! - [encode], [fit], [safetensors]: the encoder: a checkpoint fitted to those curves and written as an archive
 //! - [bits], [convert], [lookup]: the primitives everything else shares
+//! - [pages]: the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place
+//! - [hip]: multiplying from those pages on a GPU through HIP, behind the `hip` feature
 //!
 //! # Example
 //!
@@ -40,7 +42,10 @@ pub mod encode;
 pub mod error;
 pub mod fit;
 pub mod group;
+#[cfg(feature = "hip")]
+pub mod hip;
 pub mod lookup;
+pub mod pages;
 pub mod parallel;
 pub mod pyjson;
 pub mod quantile;

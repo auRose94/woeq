@@ -8,8 +8,10 @@ use crate::convert::{Bf16, Element, F16};
 use crate::dtype::{Dtype, OutDtype};
 use crate::error::{Error, Result};
 use crate::lookup::Lookup;
+use crate::pages::{PageSet, PageTensor};
 use crate::parallel::{self, Chunk};
 use crate::quantile::LevelCurve;
+use crate::spline::PageCurve;
 use crate::tensor::{Tensor, aligned_zeroes, view_mut, view_ref};
 use crate::trajectory::{WEIGHT_FLOOR, basis_weights_at_x, member_depth};
 
@@ -261,6 +263,130 @@ pub fn unsupported<S: AsRef<str>>(
         .collect()
 }
 
+/// Every tensor stored as `spline_quantile` pages, with the curve each is evaluated on, for
+/// a backend that reads the pages where they lie (see [crate::pages]): a standalone entry,
+/// or a trajectory member that is one basis tensor of its own. A member whose weights are
+/// a combination is no page tensor, and other codecs are left out.
+pub(crate) fn page_tensors(archive: &Archive) -> Result<PageSet> {
+    fn add(
+        archive: &Archive,
+        blob: &Blob,
+        name: &str,
+        set: &mut PageSet,
+        curves_seen: &mut Vec<(usize, Vec<f32>)>,
+    ) -> Result<()> {
+        let geometry = page_meta(blob)?;
+        // A tensor of no pages holds nothing to read; the decoder leaves it empty too.
+        if geometry.num_pages == 0 || geometry.page_size == 0 {
+            return Ok(());
+        }
+        let x_knots = read_f32_array(archive, blob.array("x_knots")?)?;
+        // One curve per list of knots and count of levels: the levels are the width's.
+        let levels = 1usize << geometry.bits;
+        let curve = match curves_seen
+            .iter()
+            .position(|(seen, knots)| *seen == levels && knots == &x_knots)
+        {
+            Some(curve) => curve,
+            None => {
+                set.curves.push(PageCurve::new(&x_knots, levels)?);
+                curves_seen.push((levels, x_knots));
+                set.curves.len() - 1
+            }
+        };
+        let knots = set.curves[curve].knots();
+        let y_knots = blob.array("y_knots")?.clone();
+        if y_knots.shape.as_slice() != [geometry.num_pages as u64, knots as u64] {
+            return Err(Error::Format(format!(
+                "{name:?} stores knot values of shape {:?} for {} pages of {knots} knots",
+                y_knots.shape, geometry.num_pages
+            )));
+        }
+        if y_knots.dtype()? != Dtype::Float16 {
+            return Err(Error::Unsupported(format!(
+                "knot values stored as {}",
+                y_knots.dtype()?.name()
+            )));
+        }
+        let packed_idx = blob.array("packed_idx")?.clone();
+        if packed_idx.dtype()? != Dtype::Uint8 {
+            return Err(Error::Format(format!(
+                "{name:?} stores coordinates that are not bytes"
+            )));
+        }
+        set.tensors.push(PageTensor {
+            name: name.to_string(),
+            shape: blob.shape.to_vec(),
+            bits: geometry.bits,
+            page_size: geometry.page_size,
+            num_pages: geometry.num_pages,
+            knots,
+            curve,
+            y_knots,
+            packed_idx,
+        });
+        Ok(())
+    }
+
+    let mut set = PageSet::default();
+    let mut curves_seen: Vec<(usize, Vec<f32>)> = Vec::new();
+    for entry in &archive.manifest().entries {
+        if entry.is_trajectory() {
+            let sub_codec = entry
+                .meta
+                .get("sub_codec")
+                .and_then(Value::as_str)
+                .unwrap_or("quantile_curve");
+            if sub_codec != "spline_quantile" {
+                continue;
+            }
+            let shape = layer_shape(entry)?;
+            let metas = entry
+                .meta
+                .get("sub_metas")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::Format(format!(
+                        "trajectory {:?} has no meta for its basis tensors",
+                        entry.name
+                    ))
+                })?;
+            for (k, name) in entry.member_names.iter().enumerate() {
+                // At its own depth the member's weights make it one basis tensor, or it is
+                // a combination and no page tensor of its own.
+                let weights = basis_weights_at_x(entry, member_depth(entry, k), None)?;
+                if only_unit_basis(&weights) != Some(k) {
+                    continue;
+                }
+                let meta = metas.get(k).ok_or_else(|| {
+                    Error::Format(format!(
+                        "trajectory {:?} has no meta for basis {k}",
+                        entry.name
+                    ))
+                })?;
+                let blob = Blob {
+                    entry,
+                    prefix: &format!("basis_{k}."),
+                    meta,
+                    shape: &shape,
+                    codec: sub_codec,
+                };
+                add(archive, &blob, name, &mut set, &mut curves_seen)?;
+            }
+        } else if entry.codec == "spline_quantile" {
+            let blob = Blob {
+                entry,
+                prefix: "",
+                meta: &entry.meta,
+                shape: &entry.shape,
+                codec: &entry.codec,
+            };
+            add(archive, &blob, &entry.name, &mut set, &mut curves_seen)?;
+        }
+    }
+    Ok(set)
+}
+
 /// One blob as the decoders see it: a standalone tensor, or one basis tensor of a
 /// trajectory, whose arrays carry a `basis_k.` prefix and whose meta is its own.
 struct Blob<'a> {
@@ -293,6 +419,17 @@ fn combine_into(
     let layer_shape = layer_shape(entry)?;
     let numel: u64 = layer_shape.iter().product();
     let out = output_slice(buffer, numel, options.dtype)?;
+    if let Some(k) = only_unit_basis(weights) {
+        return decode_basis_into(
+            archive,
+            entry,
+            k,
+            &layer_shape,
+            options.dtype,
+            options.workers,
+            out,
+        );
+    }
     // The thresholds compare Python floats, so they are applied in double precision.
     let active: Vec<(usize, f32)> = weights
         .iter()
@@ -308,17 +445,6 @@ fn combine_into(
         return Ok(());
     }
     let is_unit = |w: f32| (f64::from(w) - 1.0).abs() < WEIGHT_FLOOR;
-    if active.len() == 1 && is_unit(active[0].1) {
-        return decode_basis_into(
-            archive,
-            entry,
-            active[0].0,
-            &layer_shape,
-            options.dtype,
-            options.workers,
-            out,
-        );
-    }
     // Several basis tensors: add them in float32 in order, then round once, as torch does.
     let mut sum: Option<Vec<f32>> = None;
     for (k, w) in active {
@@ -346,6 +472,22 @@ fn combine_into(
     let values = sum.unwrap_or_default();
     with_element!(options.dtype, E => store_cast::<E>(&values, out));
     Ok(())
+}
+
+/// The one basis tensor a weight vector amounts to, when it holds a single weight of one
+/// with every other weight negligible: what decodes directly, and the trajectory member
+/// that is a page tensor of its own.
+fn only_unit_basis(weights: &[f32]) -> Option<usize> {
+    // The thresholds compare Python floats, so they are applied in double precision.
+    let mut active = weights.iter().enumerate().filter(|(_, w)| {
+        let magnitude = f64::from(**w).abs();
+        magnitude.is_nan() || magnitude >= WEIGHT_FLOOR
+    });
+    let (k, w) = active.next()?;
+    if active.next().is_some() {
+        return None;
+    }
+    ((f64::from(*w) - 1.0).abs() < WEIGHT_FLOOR).then_some(k)
 }
 
 /// Basis tensor `k` of a trajectory, as `dtype` elements at the start of `out`.

@@ -1,0 +1,95 @@
+//! The kernels' C interface: the two structs a job is built from, and the calls.
+
+use std::ffi::{CStr, c_char, c_void};
+
+use crate::dtype::OutDtype;
+use crate::error::{Error, Result};
+
+/// The generic product: one block a row, over the jobs' rows.
+pub(crate) const ROWS: i32 = 0;
+/// The dense decode of the jobs' pages: one block a page, over the jobs' pages.
+pub(crate) const PAGES: i32 = 1;
+/// The product for the published pages: one block a row, over the jobs' rows.
+pub(crate) const PUBLISHED: i32 = 2;
+
+/// What every page of a tensor shares about its curve, as the kernels read it.
+#[repr(C)]
+pub(crate) struct Curve {
+    pub(crate) knots: i32,
+    pub(crate) levels: i32,
+    pub(crate) gaps: *const f32,
+    pub(crate) w1: *const f32,
+    pub(crate) w2: *const f32,
+    /// Four Hermite basis values a level.
+    pub(crate) basis: *const f32,
+    pub(crate) interval: *const i32,
+}
+
+/// One tensor as a job: where its pages are, and its buffers.
+#[repr(C)]
+pub(crate) struct Job {
+    pub(crate) packed: *const u8,
+    /// Float16 bits, `[pages, knots]`.
+    pub(crate) knots: *const u16,
+    pub(crate) x: *const f32,
+    pub(crate) y: *mut f32,
+    /// The dense decode's buffer.
+    pub(crate) dense: *mut f32,
+    pub(crate) numel: i64,
+    pub(crate) cols: i64,
+    pub(crate) pages: i64,
+    pub(crate) bits: i32,
+    pub(crate) page_size: i32,
+    pub(crate) round_mode: i32,
+    pub(crate) curve: *const Curve,
+}
+
+unsafe extern "C" {
+    pub(crate) fn wq_init(
+        name: *mut c_char,
+        capacity: i32,
+        compute_units: *mut i32,
+        wave_size: *mut i32,
+    ) -> i32;
+    pub(crate) fn wq_register(host: *mut c_void, bytes: usize) -> i32;
+    pub(crate) fn wq_unregister(host: *mut c_void) -> i32;
+    pub(crate) fn wq_device_pointer(host: *mut c_void, dev: *mut *mut c_void) -> i32;
+    pub(crate) fn wq_alloc_shared(
+        bytes: usize,
+        host: *mut *mut c_void,
+        dev: *mut *mut c_void,
+    ) -> i32;
+    pub(crate) fn wq_free(memory: *mut c_void) -> i32;
+    pub(crate) fn wq_alloc_device(bytes: usize, dev: *mut *mut c_void) -> i32;
+    pub(crate) fn wq_free_device(memory: *mut c_void) -> i32;
+    pub(crate) fn wq_download(host: *mut c_void, dev: *const c_void, bytes: usize) -> i32;
+    pub(crate) fn wq_run(
+        jobs: *const Job,
+        prefix: *const i64,
+        njobs: i32,
+        blocks: i64,
+        mode: i32,
+    ) -> i32;
+    pub(crate) fn wq_table(jobs: *const Job, page: i64, out: *mut f32) -> i32;
+    pub(crate) fn wq_sync() -> i32;
+    pub(crate) fn wq_error_string(code: i32) -> *const c_char;
+}
+
+/// How the kernels round a level to `dtype`.
+pub(crate) fn round_mode(dtype: OutDtype) -> Result<i32> {
+    match dtype {
+        OutDtype::Float32 => Ok(0),
+        OutDtype::Float16 => Ok(1),
+        OutDtype::BFloat16 => Ok(2),
+        OutDtype::Float64 => Err(Error::Unsupported("float64 levels on the GPU".into())),
+    }
+}
+
+/// A kernel's error code into an error that says what was being done.
+pub(crate) fn check(code: i32, what: &str) -> Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let message = unsafe { CStr::from_ptr(wq_error_string(code)) }.to_string_lossy();
+    Err(Error::Gpu(format!("{what}: {message}")))
+}
