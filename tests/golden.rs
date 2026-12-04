@@ -463,3 +463,65 @@ fn unknown_codecs_and_names_are_reported() {
     let error = Archive::open(golden("does-not-exist.waeq")).unwrap_err();
     assert!(matches!(error, woeq::Error::Io(_)), "{error}");
 }
+
+/// The encoder's page fit against `fit_spline_quantile_pages`: every knot value and every
+/// coordinate of every page, bit for bit (`fit.json`, written by the same tool).
+#[test]
+fn fitted_pages_match_python() {
+    let text = std::fs::read_to_string(golden("fit.json"))
+        .expect("tests/golden/fit.json; run tools/make_golden.py");
+    let cases: Vec<Value> = serde_json::from_str(&text).expect("fit.json parses");
+    let mut scratch = woeq::fit::Scratch::new();
+    for case in &cases {
+        let (width, knots, iters, page_len) = (
+            case["bits"].as_u64().expect("bits") as u32,
+            case["knots"].as_u64().expect("knots") as usize,
+            case["lloyd_iters"].as_u64().expect("lloyd_iters") as usize,
+            case["page_len"].as_u64().expect("page_len") as usize,
+        );
+        let what = format!("{width} bits, {knots} knots, pages of {page_len}, {iters} iterations");
+        let fit = woeq::fit::PageFit::new(width, knots, iters).expect("a fit");
+        let pages = f32s(&case["pages"]);
+        let ours = fit.fit(&pages, page_len, &mut scratch);
+        let x: Vec<u32> = fit.x_knots().iter().map(|v| v.to_bits()).collect();
+        assert!(
+            first_mismatch(&x, &u32s(&case["x_knots"])).is_none(),
+            "knot coordinates, {what}"
+        );
+        let y: Vec<u32> = ours.y_knots.iter().map(|&b| u32::from(b)).collect();
+        assert!(
+            first_mismatch(&y, &u32s(&case["y_knots"])).is_none(),
+            "knot values, {what}"
+        );
+        let mut unpacked = vec![0u8; pages.len()];
+        bits::unpack_into(&ours.packed, width, &mut unpacked).expect("the coordinates unpack");
+        let expected: Vec<u8> = u32s(&case["idx"]).iter().map(|&v| v as u8).collect();
+        assert!(
+            first_mismatch(&unpacked, &expected).is_none(),
+            "coordinates, {what}"
+        );
+    }
+}
+
+/// The encoder against the Python encoder: a tiny checkpoint, encoded by both, is the
+/// same archive to the byte (`tests/golden/checkpoint/`, and `checkpoint.waeq`, which the
+/// Python package's `encode_safetensors_model` wrote from it).
+#[test]
+fn an_archive_is_encoded_with_the_python_encoders_bytes() {
+    let directory = std::env::temp_dir().join(format!("woeq-encode-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a scratch directory");
+    let output = directory.join("checkpoint.waeq");
+    let options = woeq::encode::EncodeOptions {
+        bits: 4,
+        workers: 2,
+        ..Default::default()
+    };
+    woeq::encode::encode(&golden("checkpoint"), &output, &options, |_, _| {}).expect("the encode");
+    let ours = std::fs::read(&output).expect("the archive written here");
+    let _ = std::fs::remove_dir_all(&directory);
+    let theirs = std::fs::read(golden("checkpoint.waeq")).expect("Python's archive");
+    assert_eq!(ours.len(), theirs.len(), "the archives' lengths");
+    if let Some(at) = ours.iter().zip(&theirs).position(|(a, b)| a != b) {
+        panic!("the archives differ at byte {at}");
+    }
+}

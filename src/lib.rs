@@ -13,6 +13,7 @@
 //! - [spline], [quantile]: the curve a page is stored as
 //! - [trajectory]: the weights that combine a group's basis tensors into one member
 //! - [decode]: the codec dispatch that ties them together
+//! - [encode], [fit], [safetensors]: the encoder: a checkpoint fitted to those curves and written as an archive
 //! - [bits], [convert], [lookup]: the primitives everything else shares
 //!
 //! # Example
@@ -35,10 +36,15 @@ pub mod container;
 pub mod convert;
 pub mod decode;
 pub mod dtype;
+pub mod encode;
 pub mod error;
+pub mod fit;
+pub mod group;
 pub mod lookup;
 pub mod parallel;
+pub mod pyjson;
 pub mod quantile;
+pub mod safetensors;
 pub mod spline;
 pub mod tensor;
 pub mod trajectory;

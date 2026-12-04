@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -52,6 +53,9 @@ def sha(data: bytes) -> str:
 
 def unit_vectors() -> dict:
     rng = np.random.default_rng(2026)
+    # The knots and coefficients below come from torch's global generator: seed it, or
+    # every run of this tool writes a different file.
+    torch.manual_seed(2026)
     out: dict = {}
 
     # linspace over every level count a bit width gives, and a few odd sizes.
@@ -231,14 +235,105 @@ def small_archive(path: Path) -> dict:
     return expected
 
 
+def fit_cases() -> list[dict]:
+    """Pages fitted by `fit_spline_quantile_pages` at several widths, knot counts, page lengths
+    and refinement counts: the knots and coordinates the Rust encoder must write again."""
+    from waeq.math_ops import fit_spline_quantile_pages
+
+    torch.manual_seed(7)
+    cases = []
+    for bits, knots, page_len, iters in [
+        (4, 8, 512, 10), (6, 8, 512, 10), (2, 2, 512, 10), (5, 4, 512, 10), (4, 8, 100, 3),
+        (8, 8, 512, 0), (4, 3, 64, 10), (3, 8, 512, 10), (4, 16, 512, 10),
+    ]:
+        pages = []
+        for _ in range(2):
+            pages.append(torch.randn(page_len) * 0.02)
+            pages.append(torch.randn(page_len) * 0.02 + 0.05 * (torch.rand(page_len) < 0.03) * torch.randn(page_len))
+            pages.append(torch.rand(page_len) * 2 - 1)
+            pages.append(torch.round(torch.randn(page_len) * 4) / 4)
+            pages.append(torch.full((page_len,), 0.125))
+            pages.append(torch.cat([torch.randn(page_len - 1) * 0.01, torch.tensor([40.0])]))
+        work = torch.stack(pages).to(torch.bfloat16).float().contiguous()
+        x_knots, y_knots, q_idx = fit_spline_quantile_pages(work, bits=bits, num_knots=knots, lloyd_iters=iters)
+        cases.append({
+            "bits": bits, "knots": knots, "page_len": page_len, "lloyd_iters": iters,
+            "pages": f32_bits(work.reshape(-1)),
+            "x_knots": f32_bits(x_knots),
+            "y_knots": f16_bits(y_knots.reshape(-1).to(torch.float16)),
+            "idx": [int(v) for v in q_idx.reshape(-1).tolist()],
+        })
+    return cases
+
+
+def tiny_checkpoint() -> int:
+    """A small checkpoint in the shape of a Hugging Face model, and the archive the Python
+    encoder writes from it: what the Rust encoder has to write again, byte for byte.
+
+    Three layers, so that the grouping of a layer's tensors into trajectories has members
+    to join; two shapes under one role, which the grouping names apart; a tied embedding;
+    1-D tensors and a scalar, which pass through; pages shorter than a page, one exactly
+    a page long and one that needs padding.
+    """
+    from safetensors.torch import save_file
+
+    from waeq.encoder import encode_safetensors_model
+
+    root = OUT / "checkpoint"
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir()
+    tensors = {"model.embed_tokens.weight": source(40, 16, seed=200), "model.norm.weight": source(16, seed=201)}
+    seed = 210
+    for layer in range(3):
+        tag = f"model.layers.{layer}"
+        seed += 1
+        tensors[f"{tag}.self_attn.q_proj.weight"] = source(16, 16, seed=seed)
+        seed += 1
+        tensors[f"{tag}.self_attn.k_proj.weight"] = source(8, 16, seed=seed)
+        seed += 1
+        tensors[f"{tag}.self_attn.v_proj.weight"] = source(16 if layer < 2 else 12, 16, seed=seed)
+        seed += 1
+        tensors[f"{tag}.mlp.gate_proj.weight"] = source(32, 16, seed=seed)
+        seed += 1
+        tensors[f"{tag}.mlp.down_proj.weight"] = source(16, 32, seed=seed)
+        seed += 1
+        tensors[f"{tag}.input_layernorm.weight"] = source(16, seed=seed)
+    tensors["model.layers.0.self_attn.softmax_offset"] = source(16, seed=240)
+    tensors["model.layers.0.mlp.act_scale"] = source(seed=241).reshape(())
+    save_file(tensors, str(root / "model.safetensors"))
+    (root / "config.json").write_text(json.dumps({
+        "architectures": ["TinyForCausalLM"], "model_type": "tiny", "hidden_size": 16,
+        "num_hidden_layers": 3, "tie_word_embeddings": True,
+    }, indent=2) + "\n")
+    for name, text in [
+        ("tokenizer_config.json", '{"model_max_length": 64}\n'),
+        ("tokenizer.json", "{}\n"),
+        ("generation_config.json", '{"do_sample": false}\n'),
+        ("chat_template.jinja", "{{ messages }}\n"),
+    ]:
+        (root / name).write_text(text)
+    archive = OUT / "checkpoint.waeq"
+    encode_safetensors_model(
+        root, archive,
+        cfg("hybrid", trajectory_mode="spline", hybrid_sub_codec="spline_quantile", bits=4),
+        device="cpu", compute_metrics=False,
+    )
+    return archive.stat().st_size
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     unit = unit_vectors()
     (OUT / "unit.json").write_text(json.dumps(unit, separators=(",", ":")))
+    cases = fit_cases()
+    (OUT / "fit.json").write_text(json.dumps(cases, separators=(",", ":")))
     expected = small_archive(OUT / "small.waeq")
     (OUT / "small.json").write_text(json.dumps(expected, indent=1) + "\n")
+    checkpoint = tiny_checkpoint()
     size = (OUT / "small.waeq").stat().st_size
-    print(f"wrote unit.json ({(OUT / 'unit.json').stat().st_size:,} bytes), small.waeq ({size:,} bytes), "
+    print(f"checkpoint.waeq: {checkpoint:,} bytes; " + f"wrote unit.json ({(OUT / 'unit.json').stat().st_size:,} bytes), fit.json ({len(cases)} cases, "
+          f"{(OUT / 'fit.json').stat().st_size:,} bytes), small.waeq ({size:,} bytes), "
           f"{len(expected['tensors'])} tensors and {len(expected['between'])} between-knot evaluations")
 
 

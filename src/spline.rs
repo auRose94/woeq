@@ -31,6 +31,26 @@ pub fn level_coords(num_levels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// `torch.linspace(start, end, n)` in float32, with the two halves filled as above.
+pub fn linspace(start: f32, end: f32, n: usize) -> Vec<f32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![start];
+    }
+    let step = (end - start) / (n - 1) as f32;
+    (0..n)
+        .map(|i| {
+            if i < n / 2 {
+                step.mul_add(i as f32, start)
+            } else {
+                (-step).mul_add((n - 1 - i) as f32, end)
+            }
+        })
+        .collect()
+}
+
 /// The interval holding `x`: the last knot at or before it, as `searchsorted` picks it.
 fn interval_of(x_knots: &[f32], x: f32) -> usize {
     let count = x_knots.iter().filter(|&&knot| knot <= x).count();

@@ -1,11 +1,14 @@
 # WoEQ
 
-**Weights over Equations, read close to the metal: a Rust decoder for the `.waeq` archives that [`waeq`](https://github.com/auRose94/waeq) writes.**
+**Weights over Equations, read close to the metal: a Rust decoder and encoder for the `.waeq` archives that [`waeq`](https://github.com/auRose94/waeq) writes.**
 
-A `.waeq` archive stores no weight matrix as numbers. Every 512-weight page is a small monotone curve plus bit-packed coordinates, and each layer group also has a continuous depth trajectory. The Python package encodes those archives and runs models from them; WoEQ reads one and synthesizes its tensors, **bit for bit as the Python decoder does**, several times faster per core and without a pool of forked processes. It is a command line, a Rust library, and a Python module that decodes straight into torch tensors.
+A `.waeq` archive stores no weight matrix as numbers. Every 512-weight page is a small monotone curve plus bit-packed coordinates, and each layer group also has a continuous depth trajectory. WoEQ reads an archive and synthesizes its tensors, **bit for bit as the Python decoder does**, several times faster per core and without a pool of forked processes, and it encodes a SafeTensors checkpoint into an archive **with the same bytes the Python encoder writes**, in a fifth of the time and 2 GiB of memory. It is a command line, a Rust library, and a Python module that decodes straight into torch tensors.
 
 ```
-model.waeq   WAEQ0001 container: JSON manifest + SHA-256 + packed equation payloads
+checkpoint    woeq encode SRC_DIR out.waeq   a Hugging Face checkpoint fitted into an archive: the Python encoder's bytes
+    |
+    v
+model.waeq    WAEQ0001 container: JSON manifest + SHA-256 + packed equation payloads
         |     woeq inspect --verify      the manifest in 10 ms, the payload hash at 2 GB/s
         |     woeq decode  NAME          one tensor, in bfloat16, float16, float32 or float64
         |     woeq bench                 every tensor of the archive, on N threads
@@ -17,7 +20,9 @@ Loading all of Flint-1.1 4-bit (36,734 tensors, 39.8 billion elements, 74 GiB of
 takes **10.2 s on one thread and 0.56 s on 16** when each tensor is dropped after it is
 decoded. The Python package uses WoEQ when it is installed: that model, a 40B one, then
 loads from its archive in **4.1 s on 16 threads, against 38.9 s** with the Python
-decoder's 16 forked processes, and every parameter is the same bits.
+decoder's 16 forked processes, and every parameter is the same bits. Encoding it takes
+**237 s on 32 threads in 2.2 GiB of memory, against 20 minutes** in Python, and the
+archive is the published one byte for byte.
 
 ## Status
 
@@ -33,7 +38,16 @@ Decoding, for what the published archives contain:
 | `dct_block` pages (the `dct` archives) | not yet | the inverse block DCT is a matrix product, whose rounding depends on the BLAS |
 | `chebyshev`, `spline`, low-pass `dct` pages | not yet | first-draft ablations; nothing published uses them |
 
-There is no encoder here yet; the Python package keeps doing that.
+Encoding, for what the published archives hold:
+
+| Stored as | Encoded | Notes |
+|---|---|---|
+| `hybrid` trajectories over `spline_quantile` pages | yes | what `waeq`'s `hybrid` codec writes by default: 1 to 8 bits a coordinate, any knot count, page size and Lloyd iteration count; BF16, FP16, FP32 or FP64 checkpoints |
+| one-dimensional tensors | yes | as float16, as the Python encoder keeps them |
+| token embeddings and the output head | yes | fitted like any other matrix; `--embeddings-fp16` keeps them as float16, the Python encoder's `keep_embeddings_fp16` |
+| everything else (`quantile_curve` pages, `chebyshev` trajectories, `dct_block`, compensation, bit plans) | not yet | nothing published was encoded that way |
+
+There is no Python module for the encoder: it is the command line and the Rust library.
 
 ## Bit for bit
 
@@ -46,7 +60,10 @@ bfloat16 and float16, numpy's bit layout. It is checked two ways:
   archive with a little of everything (all eight bit widths, pages that do not fill
   whole bytes, both page codecs, identity, fitted, mixed-precision and arc-length
   trajectories). All 56 tensors hash the same in both languages in all four dtypes, on
-  any number of threads. CI runs this on x86-64 and arm64.
+  any number of threads. CI runs this on x86-64 and arm64: the x86-64 runners have AVX2
+  and no AVX-512, the arm64 runners NEON, so every run holds those two kernels to the
+  loop and decodes the golden files through them. The AVX-512 kernel is held to the loop
+  on the Ryzen above, and a CI job tries it on a CPU QEMU emulates.
 - **The published archives**: samples of Flint-1.1 4-bit (582 tensors), Flint-1.1 6-bit
   (376) and Qwen3.8-27B 4-bit (306), 1,264 tensors and 9.4 billion elements in all, every
   kind of entry, decoded by both decoders and hashed: zero mismatches. The 4-bit samples
@@ -57,6 +74,19 @@ knots. Python takes those weights from a float32 LAPACK solve, whose rounding de
 on the BLAS; WoEQ solves the same tridiagonal system in float64. On a knot, which is
 where every layer of a stored model sits, both give a unit vector exactly. Between
 knots they agree to 4e-6 in the weights and 6e-8 in the decoded values.
+
+The encoder is held to the same standard, and the Python fit is plain float32 in a known
+order, so it is byte for byte:
+
+- **Pages from `fit_spline_quantile_pages`** (`tests/golden/fit.json`): twelve pages at
+  each of nine settings of bits, knots, page size and iteration count, with ties, a
+  constant page and an outlier among them. Every knot and every coordinate is the same.
+- **Qwen2.5-1.5B-Instruct at 6 bits**: a payload of 1,206,209,696 bytes with the SHA-256
+  of the archive the Python encoder had written the day before.
+- **The published Flint-1.1 4-bit archive**: 21,137,420,096 bytes of payload, the same
+  SHA-256 (`47e52620…`) as the archive on Hugging Face and as its manifest records. The
+  manifests agree field for field and in order, except for `chat_template.jinja`, which
+  the source directory holds now and Python's own bundling includes with the same bytes.
 
 ## Speed
 
@@ -71,6 +101,20 @@ per-core comparison (a Ryzen AI Max+ 395, 32 cores):
 | Flint-1.1 4-bit, all 36,734 tensors | 39.79 G | | 10.2 s | 0.56 s |
 | Flint-1.1 6-bit, all 36,734 tensors | 39.79 G | | 13.8 s | 0.88 s |
 
+The lookup takes the quickest path the CPU has, and the three it knows were timed on the
+same samples with `WOEQ_LOOKUP`, which names the path to take:
+
+| Sample | AVX-512, 1 thread | AVX2, 1 thread | the loop, 1 thread |
+|---|---:|---:|---:|
+| Flint-1.1 4-bit, 582 tensors | 0.11 s | 0.13 s | 0.46 s |
+| Flint-1.1 6-bit, 376 tensors | 0.13 s | 0.16 s | 0.61 s |
+| Qwen3.8-27B 4-bit, 306 tensors | 1.43 s | 1.56 s | 5.21 s |
+
+AVX2 keeps 79 to 92% of AVX-512's throughput here and is 3.3 to 3.8 times the loop; on
+16 threads the two are the same (the Qwen sample in 0.38 s and 0.39 s), where memory
+sets the pace. Every path was hashed against the Python decoder's on the three samples:
+zero mismatches.
+
 Into memory that is written for the first time, the Qwen sample goes through the module
 into the one 15.3 GiB torch tensor it keeps in 0.39 s on 16 threads (25 G elements/s),
 and `waeq`'s loader fills Flint's 94 stacked expert parameters, 37.85 billion values, in
@@ -81,26 +125,46 @@ That is 5.4 G elements a second on one core: 0.19 ns each, 10.7 GiB/s of bfloat1
 written from 4-bit coordinates. The page decode evaluates each page's curve into a table
 of levels and gathers from it, so the curve's values are rounded once per level and the
 gather writes the output dtype directly. For 4- and 6-bit coordinates into bfloat16 or
-float16, which is how the published archives are read, the gather takes 64 at a time
-with AVX-512 where the CPU has the instructions: `vpmultishiftqb` cuts the coordinates
-out of the packed bytes and `vpermw` picks them from the table. It picks the entries the
-one-at-a-time loop picks, so the bits do not depend on the CPU; the other widths and the
-wider dtypes still gather one at a time. What is left of a page's time on one core is
-its curve: twenty-seven float32 divisions for the slopes of an 8-knot page, then seven
+float16, which is how the published archives are read, the gather takes many at a time
+with whatever the CPU has, chosen at run time: 64 at a time with AVX-512, where
+`vpmultishiftqb` cuts the coordinates out of the packed bytes and `vpermw` picks them
+from the table; 32 at a time with AVX2, on the x86-64 CPUs that have it and no AVX-512
+(Intel's 12th to 14th generations, Zen 2 and 3), where byte shuffles do both; 16 at a time with NEON's table lookup, on every arm64 CPU. Each picks
+the entries the one-at-a-time loop picks, so the bits do not depend on the CPU; the
+other widths and the wider dtypes still gather one at a time. What is left of a page's
+time on one core is twenty-seven float32 divisions for the slopes of an 8-knot page, then seven
 operations a level.
 
 Reproduce it against a local archive with `tools/archive_hashes.py` and
 `woeq bench --names --hashes` (see the docstring of the tool).
 
+Encoding is the other way round, and its cost is the fit: ten Lloyd iterations, each a
+binary search of every element against sixty-three midpoints. Flint-1.1 at 4 bits, 39.79
+billion parameters in 1,027 entries, encodes in **237 s on 32 threads at 2.23 GiB of
+memory**, against 20 minutes in Python; the 1.5B model above in 11 s at 1.6 GiB. The
+pages of a tensor are split evenly over the threads, each with its own scratch, and
+nothing larger than one tensor's fit is held, so the memory does not grow with the
+model: it is the path that encodes a model larger than RAM.
+
 ## Use
 
 ```bash
 cargo build --release          # Rust 1.89 or later
+target/release/woeq encode /path/to/model model.waeq --bits 4 --workers 16
 target/release/woeq inspect model.waeq --verify
 target/release/woeq names model.waeq --filter experts --limit 5
 target/release/woeq decode model.waeq lm_head.weight --out lm_head.bf16 --workers 16
 target/release/woeq bench model.waeq --workers 16
 ```
+
+`encode` takes a checkpoint directory (or a single `.safetensors` file) and writes the
+archive the Python package's `hybrid` codec writes from it: the same grouping of a
+layer's tensors into trajectories, the same page curves and coordinates, the manifest
+with the model's config and tokenizer files. `--bits` (4), `--knots` (8), `--page-size`
+(512) and `--lloyd-iters` (10) are the codec's; `--workers` is how many threads fit the
+pages of one tensor (0, the default, is every core); `--embeddings-fp16` keeps the token
+embeddings and the output head as float16 instead of fitting them. It prints the
+archive's size, its ratio to the checkpoint, the payload's SHA-256 and the time taken.
 
 `decode` prints the SHA-256 of the tensor's bytes unless `--out` is given, which
 writes the raw little-endian elements (load them with `torch.frombuffer` or
@@ -167,8 +231,11 @@ let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 | `src/trajectory.rs` | the weights that combine basis tensors into a member |
 | `src/decode.rs` | the codec dispatch, the chunked page decode |
 | `src/bits.rs`, `src/convert.rs` | bit unpacking; casts that match torch |
-| `src/lookup.rs` | the table lookup of a page's coordinates, 64 at a time with AVX-512 |
+| `src/lookup.rs` | the table lookup of a page's coordinates: AVX-512, AVX2 or NEON where the CPU has them, else one at a time |
 | `src/parallel.rs` | spreading page chunks over threads |
+| `src/fit.rs`, `src/spline.rs` | the encoder's page fit: order statistics, Lloyd iterations, the knots; torch's `linspace` |
+| `src/safetensors.rs`, `src/group.rs` | the checkpoint read (header, shards, tied weights); the grouping of a layer's tensors into trajectories |
+| `src/pyjson.rs`, `src/encode.rs` | JSON written as Python writes it, for a manifest that can be patched; the encode pipeline and the archive written in place |
 | `py/` | the Python module: `Archive.decode_into`, `decode_into_many`, `decode`, `unsupported` |
 | `tools/build_python.sh` | builds the module into `target/python/` |
 | `tools/archive_hashes.py`, `tools/check_binding.py` | the same tensors decoded by the Python package, by the command line and by the module |
@@ -180,5 +247,9 @@ let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 PYTHONPATH=/path/to/waeq/src python3 tools/make_golden.py
 cargo test --release
 ```
+
+The tool writes the primitives, `fit.json` (pages the Python fit has fitted),
+`small.waeq`, and `checkpoint/` with `checkpoint.waeq`: a tiny model, and the archive
+the Python encoder writes from it, which the Rust encoder has to write again to the byte.
 
 MIT licensed, like `waeq`.

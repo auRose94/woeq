@@ -1,4 +1,4 @@
-//! The `woeq` command line: inspect, verify, decode and benchmark `.waeq` archives.
+//! The `woeq` command line: encode checkpoints, inspect, verify, decode and benchmark `.waeq` archives.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use woeq::container::{Archive, Entry};
 use woeq::decode::{DecodeOptions, decode_named};
 use woeq::dtype::OutDtype;
+use woeq::encode::{EncodeOptions, encode};
 use woeq::{Error, Result};
 
 /// Exit status of a failed verification, as in the Python `waeq` command.
@@ -90,6 +91,32 @@ enum Command {
         #[arg(long)]
         names: Option<PathBuf>,
     },
+    /// Encode a Hugging Face SafeTensors checkpoint into a .waeq archive, with the same
+    /// bytes the Python package's `hybrid` codec writes
+    Encode {
+        /// A checkpoint directory or a single .safetensors file
+        source: PathBuf,
+        /// The archive to write
+        output: PathBuf,
+        /// Bits a coordinate holds
+        #[arg(long, default_value_t = 4)]
+        bits: u32,
+        /// Knots on each page's curve
+        #[arg(long, default_value_t = 8)]
+        knots: usize,
+        /// Weights to a page
+        #[arg(long, default_value_t = 512)]
+        page_size: usize,
+        /// How often each page's centroids are refined
+        #[arg(long, default_value_t = 10)]
+        lloyd_iters: usize,
+        /// Threads that fit the pages of a tensor (0: every core)
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
+        /// Token embeddings and the output head as float16 instead of fitted pages
+        #[arg(long)]
+        embeddings_fp16: bool,
+    },
 }
 
 fn main() {
@@ -124,8 +151,64 @@ fn main() {
             hashes,
             names.as_ref(),
         ),
+        Command::Encode {
+            source,
+            output,
+            bits,
+            knots,
+            page_size,
+            lloyd_iters,
+            workers,
+            embeddings_fp16,
+        } => encode_command(
+            &source,
+            &output,
+            &EncodeOptions {
+                bits,
+                knots,
+                page_size,
+                lloyd_iters,
+                workers,
+                keep_embeddings_fp16: embeddings_fp16,
+            },
+        ),
     };
     std::process::exit(code);
+}
+
+/// `encode`: the pipeline, with a line of progress for every fiftieth of the entries.
+fn encode_command(
+    source: &std::path::Path,
+    output: &std::path::Path,
+    options: &EncodeOptions,
+) -> i32 {
+    let started = Instant::now();
+    let mut shown = 0usize;
+    let report = match encode(source, output, options, |done, total| {
+        let part = 50 * done / total.max(1);
+        if part > shown || done == total {
+            shown = part;
+            eprintln!(
+                "[encode] {done}/{total} entries, {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }) {
+        Ok(report) => report,
+        Err(e) => return fail(e),
+    };
+    let source_fp16 = report.total_params * 2;
+    println!(
+        "woeq: {} entries, {} parameters in {} ({:.2}x against bf16, {:.2} bits a parameter) in {:.1} s",
+        report.entries,
+        report.total_params,
+        human(report.archive_bytes),
+        source_fp16 as f64 / report.archive_bytes.max(1) as f64,
+        8.0 * report.payload_bytes as f64 / report.total_params.max(1) as f64,
+        report.elapsed.as_secs_f64()
+    );
+    println!("woeq: payload SHA-256 {}", report.sha256);
+    0
 }
 
 fn gib(bytes: u64) -> String {

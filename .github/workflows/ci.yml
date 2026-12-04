@@ -18,12 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # The lookup's vector path is chosen at run time from the CPU's instructions; the
-      # tests take it where the runner has them and say so where it has not.
-      - name: The AVX-512 the runner has for the lookup's vector path
+      # The lookup's vector path is chosen at run time from the CPU's instructions: the
+      # tests run every kernel the runner's CPU has and say so for the ones it has not.
+      - name: The instructions the runner has for the lookup
         run: |
           echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
-          echo "avx-512: $(grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -xE 'avx512f|avx512bw|avx512vbmi|avx512vbmi2' | tr '\n' ' ')"
+          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -xE 'avx2|avx512f|avx512bw|avx512vbmi|avx512vbmi2' | sort -u | tr '\n' ' '
+          echo
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -43,10 +44,45 @@ jobs:
       - name: Tests, against the golden files the Python package wrote
         run: cargo test --release
 
+      - name: Which lookup paths ran here
+        run: cargo test --release --lib lookup -- --nocapture | grep -E "takes|picks what|has not"
+
       - name: The command line reads an archive
         run: |
           cargo run --release -- inspect tests/golden/small.waeq --verify
           cargo run --release -- decode tests/golden/small.waeq w4.weight --dtype float32
+
+      - name: The command line encodes a checkpoint with the Python encoder's bytes
+        run: |
+          cargo run --release -- encode tests/golden/checkpoint /tmp/checkpoint.waeq --bits 4 --workers 2
+          cmp tests/golden/checkpoint.waeq /tmp/checkpoint.waeq
+
+  # The x86-64 runners have AVX2 and leave AVX-512 out, so the 64-wide kernel is run here
+  # on a CPU QEMU emulates with every instruction it knows. Whether that includes the four
+  # AVX-512 groups the kernel needs is what this job finds out: it is allowed to fail
+  # until that is known, and says which path the emulated CPU took.
+  avx512:
+    name: The AVX-512 lookup under QEMU
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-user
+
+      - name: Build the library's tests
+        run: cargo test --release --lib --no-run
+
+      - name: The lookup tests on an emulated CPU with every instruction QEMU knows
+        run: |
+          binary=$(cargo test --release --lib --no-run 2>&1 | grep -oE 'target/release/deps/woeq-[a-f0-9]+' | head -1)
+          echo "under QEMU: $(qemu-x86_64-static -cpu max -version | head -1)"
+          qemu-x86_64-static -cpu max "$binary" lookup --nocapture --test-threads 1 | grep -E "takes|picks what|has not|test result"
 
   python:
     name: Python module
