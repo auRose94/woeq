@@ -49,7 +49,8 @@ Encoding, for what the published archives hold:
 
 There is no Python module for the encoder: it is the command line and the Rust library.
 
-## Bit for bit
+<details>
+<summary><h2>Bit for bit</h2></summary>
 
 The decoder reproduces torch's arithmetic in order: float32 that rounds after every
 step, the fused multiply-add of torch's `linspace`, its round-to-nearest-even casts to
@@ -90,7 +91,10 @@ order, so it is byte for byte:
   manifests agree field for field and in order, except for `chat_template.jinja`, which
   the source directory holds now and Python's own bundling includes with the same bytes.
 
-## Speed
+</details>
+
+<details>
+<summary><h2>Speed</h2></summary>
 
 The same tensors, warm page cache, Python pinned to one torch thread for a like-for-like
 per-core comparison (a Ryzen AI Max+ 395, 32 cores):
@@ -147,6 +151,8 @@ memory**, against 20 minutes in Python; the 1.5B model above in 11 s at 1.6 GiB.
 pages of a tensor are split evenly over the threads, each with its own scratch, and
 nothing larger than one tensor's fit is held, so the memory does not grow with the
 model: it is the path that encodes a model larger than RAM.
+
+</details>
 
 ## Use
 
@@ -223,7 +229,8 @@ let options = DecodeOptions::new(OutDtype::BFloat16).with_workers(16);
 let lm_head = decode_named(&archive, "lm_head.weight", &options)?;
 ```
 
-## On a GPU
+<details>
+<summary><h2>On a GPU</h2></summary>
 
 Behind the `hip` feature, a kernel multiplies straight from an archive's pages through
 HIP, ROCm's runtime: the weights never leave their packed form, and the archive is read
@@ -338,7 +345,10 @@ care is the caller's.
 Continuous integration lints and builds the feature in an image that has ROCm, for a GPU
 it names, since its machines have none; nothing of it runs there.
 
-## A model, from its archive
+</details>
+
+<details>
+<summary><h2>A model, from its archive</h2></summary>
 
 Behind the same feature, `runner` reads a Qwen2 model from its archive and generates from
 it: the weight products on the GPU through [Matmul], and around them, on the CPU in
@@ -372,6 +382,8 @@ positions, 0.11 s the CPU's attention, gates and norms, and 15 ms the copies of 
 into the device's memory. The logits are the token at a time's own bits, all 112 positions of
 them, a chunk of 8 or of 112 alike: an input's product in a batch is that input's own, and the
 rest is the same arithmetic on it.
+
+</details>
 
 ## Layout
 
