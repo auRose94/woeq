@@ -263,6 +263,15 @@ and three pages and of two rows with two and a half; pages of 7 and 8 bits, whos
 kernel's bits, over the same elements, and before every product the check sets the output
 to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
 
+The next page's knot value is read with a page's other loads, after its barrier, and is
+turned into a value only after the page's products. Converted where it was read, it was
+waited for on the spot: a knot value is read once and never sits in a cache, so every wave
+of a block stood a memory latency on every page, which a probe with the load left out put
+at 9% of a pass on Flint. With the conversion moved, a pass on Flint is 4.6% shorter in one
+launch and 4.8% shorter a layer at a time than before the change, 1 to 2% on the 1.5B, and
+no different within the noise on the 27B or for a prompt's batch, whose kernel reads its
+knot values the same way.
+
 Several inputs at once, a prompt's tokens, go through two kernels of their own,
 [Matmul::set_inputs] and [Matmul::multiply_batch]: the generic one, for any pages, and the
 one for runs of rows, for runs of one row or of two. Every input's product is the same bits

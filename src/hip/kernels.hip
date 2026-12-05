@@ -751,17 +751,18 @@ __device__ __forceinline__ unsigned int coordinate_bits(unsigned int low, unsign
 // share of them. Each level is the generic kernel's expression in the knot values and slopes
 // of its interval, which the eight lanes exchange through shared memory: a group is eight
 // lanes of one wave, whose stores its loads follow. A page's tables, one barrier, then its
-// products for the block's runs, during which the next page's knot value and loads are
-// issued, so no page waits for its data. The page loop is unrolled two pages at a time, which
-// keeps every buffer a constant. Each thread adds its products for a row in the generic
-// kernel's order, over the generic kernel's elements, the columns 8 * thread + 512 * k of the
-// row, so the products are the same bits. A row that ends half a page in shares that page
-// with the next row, which is where a run of two rows pays: the generic kernel gives the
-// first row's end there to threads 0 to 31 and the second row's start to the same threads,
-// out of the second half's slots, exchanged through shared memory on that one page; the
-// second row's pages after it lie half a page back in the input. `prefix` counts runs of
-// TILE_RUNS runs, and the host sees that the jobs' rows fill their runs and that all the
-// pages are of one width and step.
+// products for the block's runs, during which the next page's loads are issued, so no page
+// waits for its data, the next page's knot value among them: it is turned into a value only
+// after the page's products, so that it is not waited for where it is read. The page loop is
+// unrolled two pages at a time, which keeps every buffer a constant. Each thread adds its
+// products for a row in the generic kernel's order, over the generic kernel's elements, the
+// columns 8 * thread + 512 * k of the row, so the products are the same bits. A row that ends
+// half a page in shares that page with the next row, which is where a run of two rows pays:
+// the generic kernel gives the first row's end there to threads 0 to 31 and the second row's
+// start to the same threads, out of the second half's slots, exchanged through shared memory
+// on that one page; the second row's pages after it lie half a page back in the input.
+// `prefix` counts runs of TILE_RUNS runs, and the host sees that the jobs' rows fill their
+// runs and that all the pages are of one width and step.
 template <int BITS, int STEP>
 __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs,
                                                      const long long* __restrict__ prefix, int njobs) {
@@ -793,6 +794,31 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
     int tid = threadIdx.x;
     int group = tid / GROUP;
     int knot = tid % GROUP;
+    // This thread's coordinates in every run's page, its columns of the input, and the knot
+    // values of the block's runs, a run's pages one after the other.
+    unsigned run_bytes = (unsigned)(pages * PAGE_BYTES);
+    const unsigned char* packed = job.packed + first * run_bytes + tid * BITS;
+    const float4* x4 = reinterpret_cast<const float4*>(job.x);
+    const unsigned short* runs_knots = job.knots + first * pages * GROUP;
+    // The bits of the thread's knot's value on a page of its run, a float16's. The page loop
+    // reads the next page's right after a page's barrier, with that page's other loads, and
+    // first turns them into a value after the page's products. Turned into a value where it was
+    // read, the load was waited for on the spot, before the page's other loads were issued: read
+    // once, a knot value is never cached, and every wave of a block stood a memory latency on
+    // every page. A thread of a run the block does not fill, and a page past the run's last,
+    // read a knot that exists instead, whose value is never multiplied.
+    auto knot_bits_at = [&](long long page) {
+        long long run = min((long long)group, (long long)(runs > 0 ? runs - 1 : 0));
+        long long at = pages > 0 ? run * pages + min(page, pages - 1) : 0;
+        return (unsigned)runs_knots[at * GROUP + knot];
+    };
+    auto knot_value = [&](unsigned bits) {
+        unsigned short half = (unsigned short)bits;
+        return __half2float(*reinterpret_cast<const __half*>(&half));
+    };
+    // The first page's knot value is read before the curve's constants, which lie two loads
+    // deep: it arrives under them.
+    unsigned y = knot_bits_at(0);
     float acc[TILE_RUNS][STEP];
     float gap = knot < GROUP - 1 ? curve.gaps[knot] : 0.0f;
     float weight1 = 0.0f;
@@ -802,13 +828,6 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
         weight2 = curve.w2[knot - 1];
     }
     LevelConstants<SHARE> share = read_level_constants<SHARE>(curve, knot);
-
-    // This thread's coordinates in every run's page, its columns of the input, and the knot
-    // values of its run's pages.
-    unsigned run_bytes = (unsigned)(pages * PAGE_BYTES);
-    const unsigned char* packed = job.packed + first * run_bytes + tid * BITS;
-    const float4* x4 = reinterpret_cast<const float4*>(job.x);
-    const unsigned short* knots = job.knots + (first + group) * pages * GROUP;
 
     __shared__ float tables[2][TILE_RUNS][LEVELS];
     __shared__ float partial[TILE_RUNS * STEP][THREADS / 32];
@@ -883,14 +902,10 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
             }
         }
     };
-    auto knot_at = [&](long long page) {
-        return page < pages && group < runs
-                   ? __half2float(*reinterpret_cast<const __half*>(&knots[page * GROUP + knot]))
-                   : 0.0f;
-    };
-    // One page: the block's tables for it, then its products for the block's runs, while the
-    // next page's knot value and loads are issued. Returns that knot value.
-    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], float y,
+    // One page: the block's tables for it, then, past the barrier, the next page's knot value
+    // and loads, then its products for the block's runs, under which the knot value arrives.
+    // Takes the bits of the page's knot value and returns those of the knot after it.
+    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], unsigned y_bits,
                        float (&xv)[PER_THREAD], unsigned int (&low)[TILE_RUNS],
                        unsigned int (&high)[TILE_RUNS], float (&x_next)[PER_THREAD],
                        unsigned int (&low_next)[TILE_RUNS], unsigned int (&high_next)[TILE_RUNS]) {
@@ -907,9 +922,9 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
                 }
             }
         }
-        table_of(y, table[group]);
+        table_of(knot_value(y_bits), table[group]);
         __syncthreads();
-        float y_next = knot_at(page + 1);
+        unsigned next = knot_bits_at(page + 1);
         if (page + 1 < pages) issue(page + 1, x_next, low_next, high_next);
         // The first row of a run takes a thread's own slots on every page up to the shared
         // one, where only the first half of the block holds elements of it.
@@ -957,16 +972,15 @@ __global__ void __launch_bounds__(THREADS) wq_tiles(const Job* __restrict__ jobs
                 second();
             }
         }
-        return y_next;
+        return next;
     };
 
     float xv[2][PER_THREAD];
     unsigned int low[2][TILE_RUNS];
     unsigned int high[2][TILE_RUNS];
     if (pages > 0) issue(0, xv[0], low[0], high[0]);
-    float y = knot_at(0);
     for (long long page = 0; page + 1 < pages; page += 2) {
-        float y_next = page_of(page, tables[0], y, xv[0], low[0], high[0], xv[1], low[1], high[1]);
+        unsigned y_next = page_of(page, tables[0], y, xv[0], low[0], high[0], xv[1], low[1], high[1]);
         y = page_of(page + 1, tables[1], y_next, xv[1], low[1], high[1], xv[0], low[0], high[0]);
     }
     if (pages & 1) {
@@ -1066,7 +1080,8 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
     unsigned run_bytes = (unsigned)(pages * PAGE_BYTES);
     const unsigned char* packed = job.packed + first * run_bytes + tid * BITS;
     const float4* x4 = reinterpret_cast<const float4*>(job.x);
-    const unsigned short* knots = job.knots + (first + group) * pages * GROUP;
+    // The knot values of the block's runs, a run's pages one after the other.
+    const unsigned short* runs_knots = job.knots + first * pages * GROUP;
     const long long stride4 = job.cols / 4;
 
     __shared__ float tables[2][TILE_RUNS][LEVELS];
@@ -1101,10 +1116,19 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
             }
         }
     };
-    auto knot_at = [&](long long page) {
-        return page < pages && group < runs
-                   ? __half2float(*reinterpret_cast<const __half*>(&knots[page * GROUP + knot]))
-                   : 0.0f;
+    // The bits of the thread's knot's value on a page of its run, a float16's, read as the
+    // kernel for one input reads them: right after a page's barrier, with the page's
+    // coordinates, and first turned into a value after the page's products, so that the load is
+    // not waited for where it is read. A thread of a run the block does not fill, and a page
+    // past the run's last, read a knot that exists instead, whose value is never multiplied.
+    auto knot_bits_at = [&](long long page) {
+        long long run = min((long long)group, (long long)(runs > 0 ? runs - 1 : 0));
+        long long at = pages > 0 ? run * pages + min(page, pages - 1) : 0;
+        return (unsigned)runs_knots[at * GROUP + knot];
+    };
+    auto knot_value = [&](unsigned bits) {
+        unsigned short half = (unsigned short)bits;
+        return __half2float(*reinterpret_cast<const __half*>(&half));
     };
     // The tile's inputs whose columns start at `at` of a row: this thread's eight columns,
     // loaded before any product. The last input stands for the spare columns of a short tile:
@@ -1184,8 +1208,9 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
     };
     // One page: the inputs loaded first, then the block's tables, with the inputs in flight,
     // then the products for the rows the thread's own slots serve on it, while the next page's
-    // knot value and coordinates are issued. Returns that knot value.
-    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], float y,
+    // knot value and coordinates are issued. Takes the bits of the page's knot value and returns
+    // those of the knot after it.
+    auto page_of = [&](long long page, float (&table)[TILE_RUNS][LEVELS], unsigned y_bits,
                        unsigned int (&low)[TILE_RUNS], unsigned int (&high)[TILE_RUNS],
                        unsigned int (&low_next)[TILE_RUNS], unsigned int (&high_next)[TILE_RUNS],
                        int m0, int count, float (&v)[COLUMNS][PER_THREAD]) {
@@ -1210,9 +1235,9 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
                 }
             }
         }
-        table_of(y, table[group]);
+        table_of(knot_value(y_bits), table[group]);
         __syncthreads();
-        float y_next = knot_at(page + 1);
+        unsigned next = knot_bits_at(page + 1);
         if (page + 1 < pages) issue(page + 1, low_next, high_next);
         if (own) products(table, low, high, v, false);
         if constexpr (STEP == 2) {
@@ -1231,7 +1256,7 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
                 }
             }
         }
-        return y_next;
+        return next;
     };
 
     float v[COLUMNS][PER_THREAD];
@@ -1249,10 +1274,10 @@ __global__ void __launch_bounds__(BATCH_THREADS) wq_tiles_batch(const Job* __res
 #pragma unroll
             for (int c = 0; c < COLUMNS; ++c) acc[r][c] = 0.0f;
         issue(0, low[0], high[0]);
-        float y = knot_at(0);
+        unsigned y = knot_bits_at(0);
 
         for (long long page = 0; page + 1 < pages; page += 2) {
-            float y_next = page_of(page, tables[0], y, low[0], high[0], low[1], high[1], m0, count, v);
+            unsigned y_next = page_of(page, tables[0], y, low[0], high[0], low[1], high[1], m0, count, v);
             y = page_of(page + 1, tables[1], y_next, low[1], high[1], low[0], high[0], m0, count, v);
         }
         if (pages & 1) {
