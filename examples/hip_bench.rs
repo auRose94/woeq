@@ -47,7 +47,7 @@ fn main() {
     );
     let mapped = device.map(archive.path()).expect("map the archive");
     let mut set = page_tensors(&archive).expect("the page tensors");
-    // The kernels' tables take the pages of 6 bits on 16 knots; tensors on wider curves
+    // The kernels' tables take the pages of 8 bits on 16 knots; tensors on wider curves
     // are left out here, with a word.
     let before = set.tensors.len();
     set.tensors.retain(|t| {

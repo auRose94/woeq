@@ -29,7 +29,7 @@
 #pragma clang fp contract(off)
 
 constexpr int MAX_KNOTS = 16;
-constexpr int MAX_LEVELS = 64;
+constexpr int MAX_LEVELS = 256;  // the levels of a page of 8 bits
 constexpr int THREADS = 64;
 constexpr int PER_THREAD = 8;
 constexpr int GROUP = 8;                      // threads that build one page's table, one a knot
@@ -108,6 +108,19 @@ struct LevelBasis {
     float h11;
 };
 
+// The place of level `q` between its knots: its interval and the four Hermite basis values
+// that combine the knot values and slopes there.
+__device__ __forceinline__ LevelBasis level_basis(const Curve& curve, int q) {
+    LevelBasis level{};
+    const float* b = curve.basis + 4 * q;
+    level.h00 = b[0];
+    level.h10 = b[1];
+    level.h01 = b[2];
+    level.h11 = b[3];
+    level.interval = curve.interval[q];
+    return level;
+}
+
 // Read the curve's constants for a block: the knot gaps and the tangent weights into shared
 // memory, this thread's level's basis into registers. The callers synchronize afterwards.
 __device__ __forceinline__ LevelBasis read_curve(const Curve& curve, int tid, float* gaps, float* w1, float* w2) {
@@ -116,16 +129,7 @@ __device__ __forceinline__ LevelBasis read_curve(const Curve& curve, int tid, fl
         w1[tid] = curve.w1[tid];
         w2[tid] = curve.w2[tid];
     }
-    LevelBasis level{};
-    if (tid < curve.levels) {
-        const float* b = curve.basis + 4 * tid;
-        level.h00 = b[0];
-        level.h10 = b[1];
-        level.h01 = b[2];
-        level.h11 = b[3];
-        level.interval = curve.interval[tid];
-    }
-    return level;
+    return tid < curve.levels ? level_basis(curve, tid) : LevelBasis{};
 }
 
 __device__ __forceinline__ float knot_value(const unsigned short* knots, long long page, int k, int j) {
@@ -156,21 +160,25 @@ __device__ __forceinline__ float round_level(float v, int mode) {
 }
 
 // The page's level table from the knot values in shared memory. The callers synchronize
-// before (the knots) and after (the table).
+// before (the knots) and after (the table). A thread makes its own level first, from the basis
+// it read with the curve's constants, and then one every THREADS: a curve of more levels than
+// a block has threads, the pages of 7 and 8 bits, has those read from the curve as each table
+// is made.
 __device__ __forceinline__ void build_table(const Job& job, const Curve& curve, const LevelBasis& level,
                                             float* gaps, float* w1, float* w2, float* yv, float* m, float* delta,
                                             float* table, int tid) {
     if (tid == 0 && curve.knots > 1) tangents(curve.knots, gaps, w1, w2, yv, m, delta);
     __syncthreads();
-    if (tid < curve.levels) {
+    for (int q = tid; q < curve.levels; q += THREADS) {
+        LevelBasis basis = q == tid ? level : level_basis(curve, q);
         float v;
         if (curve.knots == 1) {
             v = yv[0];
         } else {
-            int i = level.interval;
-            v = ((level.h00 * yv[i] + level.h10 * m[i]) + level.h01 * yv[i + 1]) + level.h11 * m[i + 1];
+            int i = basis.interval;
+            v = ((basis.h00 * yv[i] + basis.h10 * m[i]) + basis.h01 * yv[i + 1]) + basis.h11 * m[i + 1];
         }
-        table[tid] = round_level(v, job.round_mode);
+        table[q] = round_level(v, job.round_mode);
     }
     __syncthreads();
 }

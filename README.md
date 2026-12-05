@@ -256,12 +256,14 @@ page that lies whole in a row has its eight table reads issued together. For run
 that fill whole pages, pages of 3 to 6 bits, a third kernel takes eight runs at a time,
 reading the input vector once for the eight; a run is a row of whole pages, or two rows
 that together are, a row of two and a half pages and the one after it. The golden archive
-checks them against the decoder on the GPU, with every width from 1 to 6 bits, pages that
+checks them against the decoder on the GPU, with every width from 1 to 8 bits, pages that
 do not fill whole bytes, rows that start inside a page, and runs of one row with one, two
-and three pages and of two rows with two and a half; pages of 7 and 8 bits, whose 128 and
-256 levels do not fit the tables, are refused. Every kernel's product is the generic
-kernel's bits, over the same elements, and before every product the check sets the output
-to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
+and three pages and of two rows with two and a half. Pages of 7 and 8 bits, of 128 and 256
+levels, take the generic kernels, whose tables a thread makes from its own level and then
+one every sixty-four: on the 1.5B at 8 bits a pass costs 46 ms, 21.6 tokens a second, where
+the kernel for runs of rows gives the 6-bit pages 4.8 ms. Every kernel's product is the
+generic kernel's bits, over the same elements, and before every product the check sets the
+output to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
 
 The next page's knot value is read with a page's other loads, after its barrier, and is
 turned into a value only after the page's products. Converted where it was read, it was
@@ -291,6 +293,7 @@ the host's memory is mapped for the device, they made a prompt's read three time
 | Qwen3.8-27B 4-bit: every page tensor of the text model | 12.68 GiB | 64 ms | 15.5 tokens/s, 197 GiB/s | 12.6 tokens/s |
 | Qwen3.8-27B 6-bit: the same tensors | 18.64 GiB | 93 ms | 10.7 tokens/s, 200 GiB/s | not measured |
 | Qwen2.5-1.5B 6-bit: every page tensor of the text model | 0.95 GiB | 5.5 ms | 180 tokens/s, 172 GiB/s | not measured |
+| Qwen2.5-1.5B 8-bit: the same tensors, through the generic kernels | 1.26 GiB | 46 ms | 21.6 tokens/s, 27 GiB/s | not measured |
 | Flint-1.1 4-bit: what one token touches, six experts a layer | 1.24 GiB | 7.3 ms | 136 tokens/s, 169 GiB/s | 73.7 tokens/s |
 | Flint-1.1 6-bit: the same tensors | 1.83 GiB | 9.5 ms | 105 tokens/s, 193 GiB/s | not measured |
 

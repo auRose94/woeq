@@ -50,9 +50,10 @@
 /// The knots the kernels' tables take. A tensor on a curve of more is refused, with an
 /// error that says so; `kernels.hip` has the same number.
 pub const MAX_KNOTS: usize = 16;
-/// The levels the kernels' tables take, the pages of 6 bits. A tensor on a curve of more
-/// is refused; `kernels.hip` has the same number.
-pub const MAX_LEVELS: usize = 64;
+/// The levels the kernels' tables take, the pages of 8 bits. A tensor on a curve of more is
+/// refused; `kernels.hip` has the same number. The kernel for runs of rows is compiled for
+/// pages of 3 to 6 bits; wider pages go through the generic kernels.
+pub const MAX_LEVELS: usize = 256;
 /// The runs a block of the kernel for runs of rows takes at a time.
 pub use crate::pages::TILE_RUNS;
 /// The inputs a thread of the kernels for a batch keeps sums for, a tile. `kernels.hip` has

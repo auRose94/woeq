@@ -11,6 +11,7 @@ use woeq::dtype::OutDtype;
 use woeq::hip::{CHECK_LIMIT, COLUMNS, Check, Device, MAX_LEVELS, Matmul, check, pattern};
 use woeq::pages::{PageSet, PageTensor, page_tensors};
 use woeq::runner::{Qwen2, ordered};
+use woeq::spline::PageCurve;
 
 fn golden(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -19,23 +20,18 @@ fn golden(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn check_archive(path: &Path, sample: usize, limit: u64, within_tables: bool) -> Check {
+fn check_archive(path: &Path, sample: usize, limit: u64) -> Check {
     let archive = Archive::open(path).unwrap();
     let device = Device::new().expect("a HIP device");
     let mapped = device.map(archive.path()).unwrap();
-    let mut set = page_tensors(&archive).unwrap();
-    if within_tables {
-        // The golden archive tries every width; the kernels' tables take the pages of 6 bits.
-        set.tensors
-            .retain(|t| set.curves[t.curve].num_levels() <= MAX_LEVELS);
-    }
+    let set = page_tensors(&archive).unwrap();
     let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
     check(&archive, &mut matmul, sample, limit).unwrap()
 }
 
 #[test]
 fn the_kernels_match_the_decoder_on_the_golden_archive() {
-    let report = check_archive(&golden("small.waeq"), usize::MAX, CHECK_LIMIT, true);
+    let report = check_archive(&golden("small.waeq"), usize::MAX, CHECK_LIMIT);
     eprintln!("the golden archive: {report}");
     assert!(report.tensors > 0);
     assert!(report.is_clean(), "{report}");
@@ -47,7 +43,7 @@ fn the_kernels_match_the_decoder_on_a_named_archive() {
         eprintln!("WOEQ_HIP_ARCHIVE names no archive: none checked");
         return;
     };
-    let report = check_archive(Path::new(&path), 24, 1 << 20, false);
+    let report = check_archive(Path::new(&path), 24, 1 << 20);
     eprintln!("{path}: {report}");
     assert!(report.tensors > 0);
     assert!(report.is_clean(), "{report}");
@@ -58,9 +54,7 @@ fn a_float64_is_refused_before_any_launch() {
     let archive = Archive::open(golden("small.waeq")).unwrap();
     let device = Device::new().expect("a HIP device");
     let mapped = device.map(archive.path()).unwrap();
-    let mut set = page_tensors(&archive).unwrap();
-    set.tensors
-        .retain(|t| set.curves[t.curve].num_levels() <= MAX_LEVELS);
+    let set = page_tensors(&archive).unwrap();
     let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
     let index = set.tensors.len() as u32 - 1;
     let error = matmul.multiply(&[index], OutDtype::Float64).unwrap_err();
@@ -73,25 +67,43 @@ fn a_float64_is_refused_before_any_launch() {
 
 #[test]
 fn pages_beyond_the_tables_are_refused() {
-    // The golden archive holds pages of 8 bits, 256 levels where the tables take 64.
+    // A curve with a level more than the tables take, on a tensor of the golden archive's
+    // shape: refused as the set is placed, before anything reaches the device.
     let archive = Archive::open(golden("small.waeq")).unwrap();
     let device = Device::new().expect("a HIP device");
     let mapped = device.map(archive.path()).unwrap();
-    let set = page_tensors(&archive).unwrap();
+    let empty = || woeq::container::ArrayInfo {
+        offset: 0,
+        length: 0,
+        shape: Vec::new(),
+        dtype: "uint8".into(),
+    };
+    let set = PageSet {
+        tensors: vec![PageTensor {
+            name: "beyond.weight".into(),
+            shape: vec![512, 512],
+            bits: 9,
+            page_size: 512,
+            num_pages: 512,
+            knots: 8,
+            curve: 0,
+            y_knots: empty(),
+            packed_idx: empty(),
+        }],
+        curves: vec![PageCurve::new(&[-1.0, 0.0, 1.0], MAX_LEVELS + 1).unwrap()],
+    };
     let error = Matmul::new(&mapped, &set, archive.payload_start()).unwrap_err();
     assert!(matches!(error, woeq::Error::Unsupported(_)), "{error}");
+    assert!(format!("{error}").contains("beyond.weight"), "{error}");
     eprintln!("refused: {error}");
 }
 
-/// The golden archive's tensors within the kernels' tables, on a `Matmul`, given to `with`
-/// with their indices.
+/// The golden archive's tensors, on a `Matmul`, given to `with` with their indices.
 fn on_golden(with: impl FnOnce(&mut Matmul, &[u32])) {
     let archive = Archive::open(golden("small.waeq")).unwrap();
     let device = Device::new().expect("a HIP device");
     let mapped = device.map(archive.path()).unwrap();
-    let mut set = page_tensors(&archive).unwrap();
-    set.tensors
-        .retain(|t| set.curves[t.curve].num_levels() <= MAX_LEVELS);
+    let set = page_tensors(&archive).unwrap();
     let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
     let indices: Vec<u32> = (0..set.tensors.len() as u32).collect();
     with(&mut matmul, &indices);
