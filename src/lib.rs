@@ -13,6 +13,7 @@
 //! - [spline], [quantile]: the curve a page is stored as
 //! - [trajectory]: the weights that combine a group's basis tensors into one member
 //! - [decode]: the codec dispatch that ties them together
+//! - [record]: the page curve record, a page's knots as 67, 73 or 35 bits
 //! - [encode], [fit], [safetensors]: the encoder: a checkpoint fitted to those curves and written as an archive
 //! - [bits], [convert], [lookup]: the primitives everything else shares
 //! - [pages]: the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place
@@ -50,6 +51,7 @@ pub mod pages;
 pub mod parallel;
 pub mod pyjson;
 pub mod quantile;
+pub mod record;
 #[cfg(feature = "hip")]
 pub mod runner;
 pub mod safetensors;
