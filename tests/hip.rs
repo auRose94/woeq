@@ -91,6 +91,7 @@ fn pages_beyond_the_tables_are_refused() {
             packed_idx: empty(),
         }],
         curves: vec![PageCurve::new(&[-1.0, 0.0, 1.0], MAX_LEVELS + 1).unwrap()],
+        ..PageSet::default()
     };
     let error = Matmul::new(&mapped, &set, archive.payload_start()).unwrap_err();
     assert!(matches!(error, woeq::Error::Unsupported(_)), "{error}");

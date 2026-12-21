@@ -233,14 +233,19 @@ pub fn knot_bits(
     }
     let mut knots = Vec::with_capacity(num_pages);
     for page in 0..num_pages {
-        knots.push(page_knots(&fields_at(stream, layout.at(page), layout), templates, steps, layout)?);
+        knots.push(page_knots(
+            &fields_at(stream, layout.at(page), layout),
+            templates,
+            steps,
+            layout,
+        )?);
     }
     Ok(knots)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, LAYOUTS, knot_bits, page_fields, page_knots, stream_bytes};
+    use super::{LAYOUTS, Layout, knot_bits, page_fields, page_knots, stream_bytes};
     use crate::error::Result;
     use serde_json::Value;
 
@@ -272,7 +277,11 @@ mod tests {
             let bits = layout.curve_bits();
             assert!(bits > 0, "{layout:?}");
             assert_eq!(1u64 << bits, u64::from(layout.curves), "{layout:?}");
-            assert_eq!(25 + bits + 6 * layout.inner_bits, layout.width, "{layout:?}");
+            assert_eq!(
+                25 + bits + 6 * layout.inner_bits,
+                layout.width,
+                "{layout:?}"
+            );
         }
         assert!(Layout::of(67).is_some());
         assert!(Layout::of(73).is_some());
@@ -300,10 +309,26 @@ mod tests {
             let pages = case["pages"].as_array().expect("pages");
             for (page, want) in pages.iter().enumerate() {
                 let got = page_fields(&stream, page, layout);
-                assert_eq!(u64::from(got.maximum), want["maximum"].as_u64().unwrap(), "{case:?} page {page}");
-                assert_eq!(got.end, want["end"].as_u64().unwrap() == 1, "{case:?} page {page}");
-                assert_eq!(u64::from(got.tail), want["tail"].as_u64().unwrap(), "{case:?} page {page}");
-                assert_eq!(u64::from(got.curve), want["curve"].as_u64().unwrap(), "{case:?} page {page}");
+                assert_eq!(
+                    u64::from(got.maximum),
+                    want["maximum"].as_u64().unwrap(),
+                    "{case:?} page {page}"
+                );
+                assert_eq!(
+                    got.end,
+                    want["end"].as_u64().unwrap() == 1,
+                    "{case:?} page {page}"
+                );
+                assert_eq!(
+                    u64::from(got.tail),
+                    want["tail"].as_u64().unwrap(),
+                    "{case:?} page {page}"
+                );
+                assert_eq!(
+                    u64::from(got.curve),
+                    want["curve"].as_u64().unwrap(),
+                    "{case:?} page {page}"
+                );
                 let residuals: Vec<i16> = want["residuals"]
                     .as_array()
                     .unwrap()
@@ -334,7 +359,13 @@ mod tests {
                 .iter()
                 .map(|v| v.as_u64().unwrap() as u8)
                 .collect();
-            let got = knot_bits(&stream, case["pages"].as_array().unwrap().len(), &templates, &steps, layout)?;
+            let got = knot_bits(
+                &stream,
+                case["pages"].as_array().unwrap().len(),
+                &templates,
+                &steps,
+                layout,
+            )?;
             let want = case["knots_float16_bits"].as_array().unwrap();
             assert_eq!(got.len(), want.len(), "{case:?}");
             for (page, row) in want.iter().enumerate() {
@@ -364,7 +395,10 @@ mod tests {
         assert!(page_knots(&fields, &[0i16; 6 * 64], &[12u8; 2], layout).is_err());
         let curve_past = page_fields(&stream, 0, layout);
         let named = page_knots(&curve_past, &[0i16; 6 * 64], &[12u8; 6], layout);
-        assert!(named.is_ok(), "a record of zeros names curve 0, which the table holds");
+        assert!(
+            named.is_ok(),
+            "a record of zeros names curve 0, which the table holds"
+        );
     }
 
     fn hex(text: &str) -> Vec<u8> {
