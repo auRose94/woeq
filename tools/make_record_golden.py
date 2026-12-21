@@ -16,8 +16,8 @@ Beside it:
   three widths), which the Rust record module is held to knot for knot.
 - `record.json` says what the archive holds: which tensors keep records, which kernel
   each goes to, where a page's record is zeros, and the SHA-256 of every tensor's decode
-  as the Python decoder gives it. WoEQ's CPU decoder cannot read records yet, so it does
-  not check those hashes; the kernels are held to the record's expansion instead, which
+  as the Python decoder gives it. WoEQ's CPU decoder is held to those hashes in its
+  golden tests; the GPU kernels are held to the record's expansion instead, which
   curve_record.json pins to the oracle.
 """
 

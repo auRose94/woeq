@@ -1,6 +1,6 @@
 //! The kernels against the CPU decoder — and, for a tensor whose curves are page records,
-//! against the record's own expansion ([crate::record], held to waeq's golden pages),
-//! which stands in for the decoder until it reads records.
+//! against the record's own expansion ([crate::record], held to waeq's golden pages), the
+//! same chain the kernels run, so the check stays independent of the decoder's page path.
 
 use std::fmt;
 use std::time::Instant;
@@ -143,8 +143,7 @@ fn record_tables(archive: &Archive, record: &PageRecord) -> Result<(Vec<i16>, Ve
 }
 
 /// The knots of a tensor's first page as float32: its float16 knot values, or — when its
-/// curves are records — the expansion of its first record, which the CPU decoder cannot
-/// read yet and [crate::record] gives.
+/// curves are records — the expansion of its first record, which [crate::record] gives.
 fn first_page_knots(
     archive: &Archive,
     tensor: &PageTensor,
@@ -310,7 +309,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
         matmul.set_input(index, &input);
 
         // The decode, against the CPU decoder's bytes — or, for a record tensor, against
-        // the record's own expansion, which stands in for the decoder here.
+        // the record's own expansion, which keeps the check off the decoder's page path.
         let mut weights = Vec::new();
         for dtype in [OutDtype::Float32, OutDtype::Float16, OutDtype::BFloat16] {
             let started = Instant::now();

@@ -8,7 +8,7 @@ use crate::convert::{Bf16, Element, F16};
 use crate::dtype::{Dtype, OutDtype};
 use crate::error::{Error, Result};
 use crate::lookup::Lookup;
-use crate::pages::{PageSet, PageTensor};
+use crate::pages::{PageCurves, PageSet, PageTensor, Params};
 use crate::parallel::{self, Chunk};
 use crate::quantile::LevelCurve;
 use crate::spline::PageCurve;
@@ -266,7 +266,8 @@ pub fn unsupported<S: AsRef<str>>(
 /// Every tensor stored as `spline_quantile` pages, with the curve each is evaluated on, for
 /// a backend that reads the pages where they lie (see [crate::pages]): a standalone entry,
 /// or a trajectory member that is one basis tensor of its own. A member whose weights are
-/// a combination is no page tensor, and other codecs are left out.
+/// a combination is no page tensor, and other codecs are left out. A blob whose curves are
+/// a page curve record lists with the record in [PageSet::records] and an empty `y_knots`.
 pub(crate) fn page_tensors(archive: &Archive) -> Result<PageSet> {
     fn add(
         archive: &Archive,
@@ -295,18 +296,31 @@ pub(crate) fn page_tensors(archive: &Archive) -> Result<PageSet> {
             }
         };
         let knots = set.curves[curve].knots();
-        let y_knots = blob.array("y_knots")?.clone();
-        if y_knots.shape.as_slice() != [geometry.num_pages as u64, knots as u64] {
-            return Err(Error::Format(format!(
-                "{name:?} stores knot values of shape {:?} for {} pages of {knots} knots",
-                y_knots.shape, geometry.num_pages
-            )));
-        }
-        if y_knots.dtype()? != Dtype::Float16 {
-            return Err(Error::Unsupported(format!(
-                "knot values stored as {}",
-                y_knots.dtype()?.name()
-            )));
+        // The curves: float16 knot values in `y_knots`, or a page curve record in their
+        // place, whose arrays the set keeps for the backends that read the pages there.
+        let (y_knots, record) = match crate::pages::page_curves(
+            blob.entry,
+            blob.prefix,
+            blob.meta,
+            name,
+            geometry.num_pages,
+            knots,
+        )? {
+            PageCurves::Knots(y_knots) => (y_knots, None),
+            PageCurves::Record(record) => {
+                // No knot values of its own: [PageSet::record] holds what the knots come
+                // from, and the tensor's `y_knots` stands empty.
+                let stand_in = ArrayInfo {
+                    offset: 0,
+                    length: 0,
+                    shape: Vec::new(),
+                    dtype: "uint8".into(),
+                };
+                (stand_in, Some(record))
+            }
+        };
+        if let Some(record) = record {
+            set.records.insert(name.to_string(), record);
         }
         let packed_idx = blob.array("packed_idx")?.clone();
         if packed_idx.dtype()? != Dtype::Uint8 {
@@ -654,26 +668,49 @@ fn decode_pages(
     let (curve, params, packed) = match blob.codec {
         "spline_quantile" => {
             let x_knots = read_f32_array(archive, blob.array("x_knots")?)?;
+            let spline = PageCurve::new(&x_knots, num_levels)?;
+            // The knot values in `y_knots`, or the curve record standing in their place:
+            // the record's pages' knots, expanded once to the array it replaces.
+            let params = match crate::pages::page_curves(
+                blob.entry,
+                blob.prefix,
+                blob.meta,
+                name,
+                meta.num_pages,
+                spline.knots(),
+            )? {
+                PageCurves::Knots(y_knots) => Params::Array(y_knots),
+                PageCurves::Record(record) => Params::Knots(crate::pages::expand_knots(
+                    archive,
+                    &record,
+                    meta.num_pages,
+                )?),
+            };
             (
-                LevelCurve::spline(&x_knots, num_levels)?,
-                blob.array("y_knots")?,
+                LevelCurve::Spline(spline),
+                params,
                 blob.array("packed_idx")?,
             )
         }
         _ => (
             LevelCurve::chebyshev(num_levels),
-            blob.array("coeffs")?,
+            Params::Array(blob.array("coeffs")?.clone()),
             blob.array("packed_idx")?,
         ),
     };
-    let per_page = match params.shape.as_slice() {
-        [pages, per_page] if *pages as usize == meta.num_pages => *per_page as usize,
-        _ => {
-            return Err(Error::Format(format!(
-                "entry {name:?} stores curve parameters of shape {:?} for {} pages",
-                params.shape, meta.num_pages
-            )));
-        }
+    let per_page = match &params {
+        Params::Array(array) => match array.shape.as_slice() {
+            [pages, per_page] if *pages as usize == meta.num_pages => *per_page as usize,
+            _ => {
+                return Err(Error::Format(format!(
+                    "entry {name:?} stores curve parameters of shape {:?} for {} pages",
+                    array.shape, meta.num_pages
+                )));
+            }
+        },
+        // A record's knots are eight to a page: the expansion stands for exactly them,
+        // and the record was read against a curve of that many knots.
+        Params::Knots(_) => 8,
     };
     if let LevelCurve::Spline(curve) = &curve
         && per_page != curve.knots()
@@ -696,7 +733,7 @@ fn decode_pages(
         )));
     }
     let params_needed = (meta.num_pages * per_page) as u64 * params_dtype.size() as u64;
-    if params.length < params_needed {
+    if params.length() < params_needed {
         return Err(Error::Format(format!(
             "entry {name:?} stores too few curve parameters"
         )));
@@ -718,10 +755,10 @@ fn decode_pages(
 }
 
 /// Where a page-coded blob keeps its pages: the curve its levels come from, the two
-/// payload arrays, and how many curve parameters one page stores.
+/// payload sources, and how many curve parameters one page stores.
 struct PageSource<'a> {
     curve: LevelCurve,
-    params: &'a ArrayInfo,
+    params: Params,
     packed: &'a ArrayInfo,
     per_page: usize,
 }
@@ -798,7 +835,7 @@ fn decode_page_tensor<E: Element>(
             }
             resize_zeroed(&mut scratch.params_bytes, count * per_page * param_size);
             let skip = (chunk.pages.start * per_page * param_size) as u64;
-            archive.read_slice(params, skip, &mut scratch.params_bytes)?;
+            params.read_slice(archive, skip, &mut scratch.params_bytes)?;
             scratch.params_f32.clear();
             match param_dtype {
                 Dtype::Float16 => {

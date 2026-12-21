@@ -1,237 +1,36 @@
 //! The page-coded tensors of an archive and where their pages lie, for a backend that
 //! reads the pages where they are instead of decoding them on a CPU: the packed coordinates
 //! and the knot values of each (or the page curve records in their place, which
-//! [crate::record] expands), and the curves they are evaluated on. [decode::page_tensors]
-//! lists the archives of today; the record-aware listing below stands in for it until the
-//! CPU decoder reads records and takes it over.
+//! [crate::record] expands), and the curves they are evaluated on. The listing itself is
+//! [decode::page_tensors]'s, which reads record tensors too; what stands where `y_knots`
+//! would is [PageRecord] here, with the expansion to the knots it stands for that the CPU
+//! decode reads a tensor through, once a blob, and [PageSet::records] holds every record
+//! for the backends that read it in place.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::Value;
 
-use crate::container::{Archive, ArrayInfo, Entry, meta_f64_list, meta_u64};
-use crate::convert::F16;
+use crate::container::{Archive, ArrayInfo, Entry};
 use crate::dtype::Dtype;
 use crate::error::{Error, Result};
 use crate::spline::PageCurve;
 use crate::tensor::view_ref;
-use crate::trajectory::{WEIGHT_FLOOR, basis_weights_at_x, member_depth};
 
 /// Every tensor the archive stores as `spline_quantile` pages, with the curve each is
 /// evaluated on: a standalone entry, or a trajectory member that is one basis tensor of
-/// its own. Other codecs are left out.
+/// its own. Other codecs are left out. One listing serves the CPU decode and the GPU
+/// path: the decoder's, which reads record tensors too.
 pub fn page_tensors(archive: &Archive) -> Result<PageSet> {
-    // decode.rs's listing asks every blob for `y_knots`, which a record tensor does not
-    // have: until its listing reads records (it waits on the CPU decoder's), this one
-    // lists the archive itself when anything in it keeps its curves as records, and hands
-    // it the archives that hold none.
-    if !has_curve_record(archive) {
-        return crate::decode::page_tensors(archive);
-    }
-    let mut set = PageSet::default();
-    let mut curves_seen: Vec<(usize, Vec<f32>)> = Vec::new();
-    for entry in &archive.manifest().entries {
-        if entry.is_trajectory() {
-            let sub_codec = entry
-                .meta
-                .get("sub_codec")
-                .and_then(Value::as_str)
-                .unwrap_or("quantile_curve");
-            if sub_codec != "spline_quantile" {
-                continue;
-            }
-            let shape = layer_shape(entry)?;
-            let metas = entry
-                .meta
-                .get("sub_metas")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    Error::Format(format!(
-                        "trajectory {:?} has no meta for its basis tensors",
-                        entry.name
-                    ))
-                })?;
-            for (k, name) in entry.member_names.iter().enumerate() {
-                // At its own depth the member's weights make it one basis tensor, or it is
-                // a combination and no page tensor of its own.
-                let weights = basis_weights_at_x(entry, member_depth(entry, k), None)?;
-                if only_unit_basis(&weights) != Some(k) {
-                    continue;
-                }
-                let meta = metas.get(k).ok_or_else(|| {
-                    Error::Format(format!(
-                        "trajectory {:?} has no meta for basis {k}",
-                        entry.name
-                    ))
-                })?;
-                add_blob(
-                    archive,
-                    &Blob {
-                        entry,
-                        meta,
-                        shape: &shape,
-                        prefix: format!("basis_{k}."),
-                        name,
-                    },
-                    &mut set,
-                    &mut curves_seen,
-                )?;
-            }
-        } else if entry.codec == "spline_quantile" {
-            add_blob(
-                archive,
-                &Blob {
-                    entry,
-                    meta: &entry.meta,
-                    shape: &entry.shape,
-                    prefix: String::new(),
-                    name: &entry.name,
-                },
-                &mut set,
-                &mut curves_seen,
-            )?;
-        }
-    }
-    Ok(set)
-}
-
-/// Whether anything in the archive keeps its curves as records: a standalone blob's meta,
-/// or the meta of a basis tensor of its trajectories.
-fn has_curve_record(archive: &Archive) -> bool {
-    let of = |meta: &Value| meta.get("curve_record").is_some_and(|v| !v.is_null());
-    archive.manifest().entries.iter().any(|entry| {
-        of(&entry.meta)
-            || entry
-                .meta
-                .get("sub_metas")
-                .and_then(Value::as_array)
-                .is_some_and(|metas| metas.iter().any(of))
-    })
-}
-
-/// One blob as the listing sees it: a standalone tensor, or one basis tensor of a
-/// trajectory, whose arrays carry a prefix and whose meta is its own.
-struct Blob<'a> {
-    entry: &'a Entry,
-    meta: &'a Value,
-    shape: &'a [u64],
-    prefix: String,
-    name: &'a str,
-}
-
-impl Blob<'_> {
-    /// The blob's array of that name, under its prefix.
-    fn array(&self, name: &str) -> Result<&ArrayInfo> {
-        self.entry.array(&format!("{}{}", self.prefix, name))
-    }
-}
-
-fn add_blob(
-    archive: &Archive,
-    blob: &Blob,
-    set: &mut PageSet,
-    curves_seen: &mut Vec<(usize, Vec<f32>)>,
-) -> Result<()> {
-    let name = blob.name;
-    // The geometry, as decode.rs's page_meta reads it.
-    let bits = meta_u64(blob.meta, "bits", name)?;
-    if !(1..=8).contains(&bits) {
-        return Err(Error::Format(format!(
-            "entry {name:?} stores {bits} bits per coordinate"
-        )));
-    }
-    let page_size = meta_u64(blob.meta, "page_size", name)? as usize;
-    let num_pages = meta_u64(blob.meta, "num_pages", name)? as usize;
-    let numel: u64 = blob.shape.iter().product();
-    if (num_pages as u64).saturating_mul(page_size as u64) < numel {
-        return Err(Error::Format(format!(
-            "entry {name:?} has {num_pages} pages of {page_size}, too few for {numel} elements"
-        )));
-    }
-    // A tensor of no pages holds nothing to read; the decoder leaves it empty too.
-    if num_pages == 0 || page_size == 0 {
-        return Ok(());
-    }
-    let x_knots = f32s_of(archive, blob.array("x_knots")?)?;
-    // One curve per list of knots and count of levels: the levels are the width's.
-    let levels = 1usize << bits;
-    let curve = match curves_seen
-        .iter()
-        .position(|(seen, knots)| *seen == levels && knots == &x_knots)
-    {
-        Some(curve) => curve,
-        None => {
-            set.curves.push(PageCurve::new(&x_knots, levels)?);
-            curves_seen.push((levels, x_knots));
-            set.curves.len() - 1
-        }
-    };
-    let knots = set.curves[curve].knots();
-    let packed_idx = blob.array("packed_idx")?.clone();
-    if packed_idx.dtype()? != Dtype::Uint8 {
-        return Err(Error::Format(format!(
-            "{name:?} stores coordinates that are not bytes"
-        )));
-    }
-    // The curves: float16 knot values in `y_knots`, or a page curve record in its place.
-    let record = blob
-        .meta
-        .get("curve_record")
-        .map(|value| {
-            let Some(width) = value.as_u64().filter(|&w| w > 0) else {
-                return Err(Error::Format(format!(
-                    "{name:?} keeps a curve_record that is not a width: {value}"
-                )));
-            };
-            record_of(blob.entry, &blob.prefix, name, width, num_pages, knots)
-        })
-        .transpose()?;
-    let y_knots = match &record {
-        Some(record) => {
-            set.records.insert(name.to_string(), record.clone());
-            // No knot values of its own: [PageSet::record] holds what the knots come from.
-            ArrayInfo {
-                offset: 0,
-                length: 0,
-                shape: Vec::new(),
-                dtype: "uint8".into(),
-            }
-        }
-        None => {
-            let y_knots = blob.array("y_knots")?.clone();
-            if y_knots.shape.as_slice() != [num_pages as u64, knots as u64] {
-                return Err(Error::Format(format!(
-                    "{name:?} stores knot values of shape {:?} for {num_pages} pages of {knots} knots",
-                    y_knots.shape
-                )));
-            }
-            if y_knots.dtype()? != Dtype::Float16 {
-                return Err(Error::Unsupported(format!(
-                    "knot values stored as {}",
-                    y_knots.dtype()?.name()
-                )));
-            }
-            y_knots
-        }
-    };
-    set.tensors.push(PageTensor {
-        name: name.to_string(),
-        shape: blob.shape.to_vec(),
-        bits: bits as u32,
-        page_size,
-        num_pages,
-        knots,
-        curve,
-        y_knots,
-        packed_idx,
-    });
-    Ok(())
+    crate::decode::page_tensors(archive)
 }
 
 /// The record a blob keeps its curves as: its layout's numbers and the three arrays that
-/// lie in `y_knots`' place, as the container stores them.
-fn record_of(
+/// lie in `y_knots`' place, as the container stores them. The listing and the CPU decode
+/// both read a blob's record through this, and the GPU path takes the arrays from the
+/// set's [PageSet::records].
+pub(crate) fn record_of(
     entry: &Entry,
     prefix: &str,
     name: &str,
@@ -291,47 +90,141 @@ fn record_of(
     })
 }
 
-/// The float32 reading of a stored array of floats, as decode.rs reads a curve's knot
-/// positions; waits for decode.rs to take the listing over, and this with it.
-fn f32s_of(archive: &Archive, array: &ArrayInfo) -> Result<Vec<f32>> {
-    let bytes = archive.read_array(array)?;
-    let mut values = Vec::with_capacity(array.numel() as usize);
-    match array.dtype()? {
-        Dtype::Float16 => values.extend(view_ref::<F16>(&bytes).iter().map(|v| v.to_f32())),
-        Dtype::Float32 => values.extend(view_ref::<f32>(&bytes).iter().copied()),
-        Dtype::Float64 => values.extend(view_ref::<f64>(&bytes).iter().map(|v| *v as f32)),
-        other => {
-            return Err(Error::Unsupported(format!(
-                "a curve's knots stored as {}",
-                other.name()
-            )));
+/// The curves of a page-coded blob, as its meta and arrays keep them: the float16 knot
+/// values of `y_knots`, or, when the meta carries `curve_record`, the page curve record
+/// standing in their place. `knots` is what the blob's curve holds, which a record needs
+/// eight of.
+pub(crate) fn page_curves(
+    entry: &Entry,
+    prefix: &str,
+    meta: &Value,
+    name: &str,
+    num_pages: usize,
+    knots: usize,
+) -> Result<PageCurves> {
+    match curve_record_width(meta, name)? {
+        None => {
+            let array = entry.array(&format!("{prefix}y_knots"))?;
+            if array.shape.as_slice() != [num_pages as u64, knots as u64] {
+                return Err(Error::Format(format!(
+                    "{name:?} stores knot values of shape {:?} for {num_pages} pages of {knots} knots",
+                    array.shape
+                )));
+            }
+            if array.dtype()? != Dtype::Float16 {
+                return Err(Error::Unsupported(format!(
+                    "knot values stored as {}",
+                    array.dtype()?.name()
+                )));
+            }
+            Ok(PageCurves::Knots(array.clone()))
+        }
+        Some(width) => Ok(PageCurves::Record(record_of(
+            entry, prefix, name, width, num_pages, knots,
+        )?)),
+    }
+}
+
+/// What stands where `y_knots` would in a page-coded blob: the float16 knot values as the
+/// archive stores them, or a page curve record in their place.
+#[derive(Clone, Debug)]
+pub(crate) enum PageCurves {
+    /// The blob's `[pages, knots]` of float16 knot values.
+    Knots(ArrayInfo),
+    /// The record's layout and the three arrays in `y_knots`' place.
+    Record(PageRecord),
+}
+
+/// The record width a blob's meta asks for, when its curves are records: the key is in
+/// the meta only when the encoder wrote one, and a null there is no record either, as
+/// waeq's loader reads it. A width the format does not name is refused, so a broken
+/// meta surfaces as an error rather than a blob that reads as something else.
+fn curve_record_width(meta: &Value, name: &str) -> Result<Option<u64>> {
+    let Some(value) = meta.get("curve_record").filter(|width| !width.is_null()) else {
+        return Ok(None);
+    };
+    let Some(width) = value.as_u64().filter(|&width| width > 0) else {
+        return Err(Error::Format(format!(
+            "{name:?} keeps a curve_record that is not a width: {value}"
+        )));
+    };
+    Ok(Some(width))
+}
+
+/// The knots a record's pages get, expanded once: float16 bit patterns one row a page, in
+/// the page's order — the bytes of the `y_knots` array the record stands for. The CPU
+/// decode reads them where it reads any knot values; the GPU kernels expand a page's
+/// record in the kernel instead, and materialise nothing.
+pub(crate) fn expand_knots(
+    archive: &Archive,
+    record: &PageRecord,
+    num_pages: usize,
+) -> Result<Vec<u8>> {
+    let stream = archive.read_array(&record.knot_records)?;
+    let templates = archive.read_array(&record.curve_templates)?;
+    let steps = archive.read_array(&record.curve_steps)?;
+    let knots = crate::record::knot_bits(
+        &stream,
+        num_pages,
+        view_ref::<i16>(&templates),
+        &steps,
+        record.layout(),
+    )?;
+    let mut bytes = Vec::with_capacity(num_pages * 16);
+    for page in &knots {
+        for value in page {
+            bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    Ok(values)
+    Ok(bytes)
 }
 
-/// The shape of one member of a trajectory, as decode.rs reads it.
-fn layer_shape(entry: &Entry) -> Result<Vec<u64>> {
-    Ok(meta_f64_list(&entry.meta, "layer_shape", &entry.name)?
-        .into_iter()
-        .map(|d| d as u64)
-        .collect())
+/// Where a page-coded blob's curve parameters are read from in a decode: the array as the
+/// archive stores it (`y_knots`, or `coeffs`), or a curve record expanded once to the
+/// float16 knot values it stands for, read from memory instead of the archive.
+pub(crate) enum Params {
+    Array(ArrayInfo),
+    /// The record's knots, float16 bit patterns one row a page: the bytes of the
+    /// `y_knots` array the record replaces.
+    Knots(Vec<u8>),
 }
 
-/// The one basis tensor a weight vector amounts to, when it holds a single weight of one
-/// with every other weight negligible: the trajectory member that is a page tensor of its
-/// own, as decode.rs decides it. The thresholds compare Python floats, so they are applied
-/// in double precision.
-fn only_unit_basis(weights: &[f32]) -> Option<usize> {
-    let mut active = weights.iter().enumerate().filter(|(_, w)| {
-        let magnitude = f64::from(**w).abs();
-        magnitude.is_nan() || magnitude >= WEIGHT_FLOOR
-    });
-    let (k, w) = active.next()?;
-    if active.next().is_some() {
-        return None;
+impl Params {
+    /// The dtype the parameters are stored as: the array's, or float16, the expanded
+    /// knots being the float16 values `y_knots` would have kept.
+    pub(crate) fn dtype(&self) -> Result<Dtype> {
+        match self {
+            Params::Array(array) => array.dtype(),
+            Params::Knots(_) => Ok(Dtype::Float16),
+        }
     }
-    ((f64::from(*w) - 1.0).abs() < WEIGHT_FLOOR).then_some(k)
+
+    /// The bytes the parameters fill.
+    pub(crate) fn length(&self) -> u64 {
+        match self {
+            Params::Array(array) => array.length,
+            Params::Knots(bytes) => bytes.len() as u64,
+        }
+    }
+
+    /// Read `buffer.len()` bytes of the parameters, starting `skip` bytes into them.
+    pub(crate) fn read_slice(&self, archive: &Archive, skip: u64, buffer: &mut [u8]) -> Result<()> {
+        match self {
+            Params::Array(array) => archive.read_slice(array, skip, buffer),
+            Params::Knots(bytes) => {
+                let skip = skip as usize;
+                let end = skip.saturating_add(buffer.len());
+                let Some(chunk) = bytes.get(skip..end) else {
+                    return Err(Error::Format(format!(
+                        "a read of bytes {skip}..{end} reaches past the {} bytes of an array",
+                        bytes.len()
+                    )));
+                };
+                buffer.copy_from_slice(chunk);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// One tensor stored as `spline_quantile` pages: a standalone entry, or a trajectory member
@@ -434,6 +327,15 @@ pub struct PageRecord {
 }
 
 impl PageRecord {
+    /// The record's layout, as [crate::record] reads one.
+    pub fn layout(&self) -> crate::record::Layout {
+        crate::record::Layout {
+            width: self.width,
+            curves: self.curves,
+            inner_bits: self.inner_bits,
+        }
+    }
+
     /// The bytes the tensor's curves take: the records' stream and the two tables.
     pub fn bytes(&self) -> u64 {
         self.knot_records.length + self.curve_templates.length + self.curve_steps.length
@@ -454,8 +356,8 @@ pub struct PageSet {
     /// Each distinct list of knots once; a tensor's `curve` indexes it.
     pub curves: Vec<PageCurve>,
     /// The page curve record of every tensor that keeps its curves as one, by its name:
-    /// what its empty `y_knots` stands for. The decoder's own listing fills nothing here,
-    /// for it lists only the archives that hold no record.
+    /// what its empty `y_knots` stands for, and what a backend that reads the pages where
+    /// they lie builds a page's knots from.
     pub records: BTreeMap<String, PageRecord>,
 }
 

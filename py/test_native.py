@@ -7,6 +7,8 @@
 Every tensor of the small golden archive must come out of `decode` (through DLPack)
 and of `decode_into` (into torch tensors and numpy buffers) with the bytes Python
 recorded, in every dtype, and `decode_into_many` must place many tensors in one buffer.
+The record archive comes out with the Python decoder's bytes too, and the module says
+that it reads page curve records.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import woeq_native
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCHIVE = ROOT / "tests" / "golden" / "small.waeq"
+RECORD_ARCHIVE = ROOT / "tests" / "golden" / "record.waeq"
 DTYPES = {
     "float32": (torch.float32, np.float32),
     "bfloat16": (torch.bfloat16, None),
@@ -202,3 +205,27 @@ def test_the_dlpack_handover_owns_and_releases_its_memory(archive, expected):
     del capsule, holder
     gc.collect()
     assert archive.tensor_names()  # the archive outlives all of it
+
+
+def test_reads_curve_records():
+    # waeq's loader asks by name, so an older module answers no by lacking it.
+    assert woeq_native.reads_curve_records() is True
+
+
+def test_the_record_archive_decodes_bit_for_bit():
+    """Every tensor of the record archive — records of all three widths, a hybrid whose
+    basis tensors carry records and a mixed one beside float16 knots, and the fallbacks
+    — comes out with the bytes the Python decoder gave."""
+    expected = json.loads((ROOT / "tests" / "golden" / "record.json").read_text())["tensors"]
+    archive = woeq_native.Archive(str(RECORD_ARCHIVE))
+    assert archive.verify() is True
+    records = 0
+    for want in expected:
+        name = want["name"]
+        out = torch.empty(want["shape"], dtype=torch.float32)
+        archive.decode_into(name, out, "float32", workers=2)
+        assert digest(raw(out)) == want["sha256"]["float32"], name
+        tensor = torch.from_dlpack(archive.decode(name, "bfloat16", workers=3))
+        assert digest(raw(tensor)) == want["sha256"]["bfloat16"], name
+        records += want["curve_record"] > 0
+    assert records == 14, "the archive's tensors whose curves are records"

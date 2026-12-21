@@ -1,7 +1,7 @@
 //! The page curve record: a page's eight float16 knot values as 67, 73 or 35 bits, in the
 //! place of the `y_knots` array. The format is waeq's `docs/curve-records.md`; this module
 //! is its decoder as pure functions, so the GPU kernels' knot reconstruction has an oracle
-//! of its own and the CPU decoder takes the same one over when it learns to read records.
+//! of its own and the CPU decoder's expansion of a tensor's records is the same one.
 //!
 //! A record holds the float16 bits of the page's maximum M (the larger in magnitude of the
 //! two tail knots), one bit saying the last knot holds M rather than the first, the other

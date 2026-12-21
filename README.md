@@ -31,7 +31,7 @@ Decoding, for what the published archives contain:
 | Stored as | Decoded | Notes |
 |---|---|---|
 | `spline_quantile` pages | yes | 8-knot monotone PCHIP curve per page, 1 to 8 bits per coordinate |
-| `spline_quantile` pages whose curve is a page curve record (`curve_record`) | on the GPU only | behind the `hip` feature the kernels read a page's knots out of its record, in place; the CPU decoder does not read records yet |
+| `spline_quantile` pages whose curve is a page curve record (`curve_record`) | yes | the CPU decoder expands a blob's records once to the knot values they stand for (`src/record.rs`, held to waeq's oracle) and decodes on as with float16 knots; behind the `hip` feature the kernels read a page's knots out of its record, in place |
 | `quantile_curve` pages | yes | the first page codec: a degree-7 Chebyshev curve per page |
 | `passthrough` | yes | the 1D norms and biases |
 | `hybrid` trajectories | yes | both trajectory modes (`spline`, `chebyshev`), either page codec, mixed precision per basis tensor |
@@ -299,7 +299,7 @@ a hybrid trajectory whose basis tensors carry records and a mixed one beside flo
 two small tensors that fall back to float16 knots, and pages whose maximum is 0 (rows
 zeroed, whose record is zeros and whose eight knots are 0x0000). Its `record.json` says
 which tensors keep records and which kernel each goes to, with the SHA-256 of the Python
-decoder's every tensor — hashes the CPU decoder cannot check until it reads records.
+decoder's every tensor, which the CPU decoder's golden tests are held to.
 Against a real archive too it holds: the 1.5B at 4 bits with records (`WOEQ_HIP_ARCHIVE`)
 checks clean, 24 tensors of it.
 

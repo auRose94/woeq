@@ -13,7 +13,7 @@ use serde_json::Value;
 use woeq::bits;
 use woeq::container::{Archive, Entry, EntryKind};
 use woeq::convert::{F16, f32_to_bf16_bits};
-use woeq::decode::{DecodeOptions, decode_member, decode_named};
+use woeq::decode::{DecodeOptions, decode_member, decode_named, decode_named_into};
 use woeq::dtype::OutDtype;
 use woeq::quantile::LevelCurve;
 use woeq::spline::{PageCurve, level_coords};
@@ -257,6 +257,80 @@ fn chebyshev_weights_match_torch() {
             first_mismatch(&ours, &theirs).unwrap_or_default()
         );
     }
+}
+
+/// The record archive (`record.waeq`, the Python encoder's own work with page curve
+/// records asked for): every tensor — standalone or a hybrid member, records or the
+/// float16-knot fallbacks — decodes to the SHA-256 the Python decoder gave, in every
+/// dtype, on one worker and several, and `decode_named_into` writes the same bytes into
+/// a caller's buffer. `record.json` holds the digests; its zero-record pages of
+/// `rec67_pub.weight` come out as 0x0000 knots through them.
+#[test]
+fn the_record_archive_decodes_bit_for_bit() {
+    let archive = Archive::open(golden("record.waeq")).unwrap();
+    assert!(
+        archive.verify().unwrap(),
+        "the record archive's payload hash"
+    );
+    let expected: Value =
+        serde_json::from_str(&std::fs::read_to_string(golden("record.json")).expect("record.json"))
+            .expect("record.json parses");
+    let mut with_records = 0;
+    let mut hybrid_records = 0;
+    for want in expected["tensors"].as_array().unwrap() {
+        let name = want["name"].as_str().unwrap();
+        for (dtype, digest) in want["sha256"].as_object().unwrap() {
+            let dtype = OutDtype::parse(dtype).unwrap();
+            for workers in [1, 3] {
+                let tensor = decode_named(
+                    &archive,
+                    name,
+                    &DecodeOptions::new(dtype).with_workers(workers),
+                )
+                .unwrap_or_else(|e| panic!("{name} as {}: {e}", dtype.name()));
+                assert_eq!(
+                    tensor.sha256(),
+                    digest.as_str().unwrap(),
+                    "{name} as {} on {workers} workers",
+                    dtype.name()
+                );
+            }
+        }
+        // The bytes land the same through a caller's buffer, on two workers.
+        let fresh = decode_named(
+            &archive,
+            name,
+            &DecodeOptions::new(OutDtype::BFloat16).with_workers(1),
+        )
+        .unwrap();
+        let mut buffer = vec![0xa5u8; fresh.data.len() + 16];
+        decode_named_into(
+            &archive,
+            name,
+            &DecodeOptions::new(OutDtype::BFloat16).with_workers(2),
+            &mut buffer[..fresh.data.len()],
+        )
+        .unwrap();
+        assert_eq!(
+            buffer[..fresh.data.len()],
+            fresh.data[..],
+            "{name} into a caller's buffer"
+        );
+        if want["curve_record"].as_u64().unwrap() > 0 {
+            with_records += 1;
+            if archive.lookup(name).unwrap().1.is_some() {
+                hybrid_records += 1;
+            }
+        }
+    }
+    assert_eq!(
+        with_records, 14,
+        "the archive's tensors whose curves are records"
+    );
+    assert_eq!(
+        hybrid_records, 4,
+        "records among a hybrid trajectory's basis tensors"
+    );
 }
 
 fn expected_tensors() -> serde_json::Map<String, Value> {

@@ -604,10 +604,19 @@ unsafe extern "C" fn release_dltensor(managed: *mut DLManagedTensor) {
     }
 }
 
+/// Whether this module reads page curve records: a `.waeq` archive whose blobs keep
+/// `curve_record` decodes here with no detour through the package's own decoder. A caller
+/// asks by name, so a module from before the records were read simply lacks the function.
+#[pyfunction]
+fn reads_curve_records() -> bool {
+    true
+}
+
 #[pymodule]
 fn woeq_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyArchive>()?;
     module.add_class::<PyTensor>()?;
+    module.add_function(wrap_pyfunction!(reads_curve_records, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
