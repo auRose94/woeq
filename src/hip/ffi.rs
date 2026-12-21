@@ -33,7 +33,8 @@ pub(crate) struct Curve {
     pub(crate) interval: *const i32,
 }
 
-/// One tensor as a job: where its pages are, and its buffers.
+/// One tensor as a job: where its pages are, and its buffers. `kernels.hip` holds the same
+/// struct, field for field.
 #[repr(C)]
 pub(crate) struct Job {
     pub(crate) packed: *const u8,
@@ -52,6 +53,19 @@ pub(crate) struct Job {
     /// The rows a run of the tiled kernel takes.
     pub(crate) row_step: i32,
     pub(crate) curve: *const Curve,
+    /// The pages' curve records, in the knot values' place, with the table of curves and
+    /// the steps of its six inner knots; null, and the three numbers under it 0, when the
+    /// knot values are float16 as they lie.
+    pub(crate) records: *const u8,
+    pub(crate) templates: *const i16,
+    pub(crate) steps: *const u8,
+    /// Bits of the record stream before the job's first page, as `Matmul::rows` reads a
+    /// row range apart.
+    pub(crate) rec_at: i64,
+    /// Bits a page's record: 67, 73 or 35.
+    pub(crate) rec_bits: i32,
+    pub(crate) curve_bits: i32,
+    pub(crate) inner_bits: i32,
 }
 
 unsafe extern "C" {
