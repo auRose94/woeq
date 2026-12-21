@@ -31,6 +31,7 @@ Decoding, for what the published archives contain:
 | Stored as | Decoded | Notes |
 |---|---|---|
 | `spline_quantile` pages | yes | 8-knot monotone PCHIP curve per page, 1 to 8 bits per coordinate |
+| `spline_quantile` pages whose curve is a page curve record (`curve_record`) | on the GPU only | behind the `hip` feature the kernels read a page's knots out of its record, in place; the CPU decoder does not read records yet |
 | `quantile_curve` pages | yes | the first page codec: a degree-7 Chebyshev curve per page |
 | `passthrough` | yes | the 1D norms and biases |
 | `hybrid` trajectories | yes | both trajectory modes (`spline`, `chebyshev`), either page codec, mixed precision per basis tensor |
@@ -272,6 +273,36 @@ the kernel for runs of rows gives the 6-bit pages 4.8 ms. Every kernel's product
 generic kernel's bits, over the same elements, and before every product the check sets the
 output to a value no product gives, so a kernel that leaves a row unwritten cannot pass.
 
+A page's curve may be a page curve record instead of its eight float16 knot values
+(`docs/curve-records.md`, in waeq's repository): 67, 73 or 35 bits where those 128 were —
+the float16 bits of the page's largest tail knot, which end holds it, the other tail as a
+share of it, one of the tensor's curves, and the six inner knots' differences from that
+curve. Every kernel that reads a knot builds the value out of the record instead of one
+float16 read: the tails from the maximum and the share, the inner knots from the curve's
+template plus the residual in a step of the maximum, each product exact in single precision
+and rounded once to float16, ties to even. The running maximum over the eight then makes the
+page monotone (a residual that was clipped, or two fitted knots within a step, can put one
+past its neighbour), and a knot that is zero is +0 after it, the pattern 0x0000. The eight
+knots sit in the eight lanes of a group, so the running maximum is three shuffles a lane and
+no barrier; the kernels for runs of rows read a page's record with its other loads, past the
+barrier, and first make a value of it after the page's products, as they did the float16
+knot. Nothing is expanded on the host and nothing is copied: the kernels read the records
+where the archive is mapped, like every other array.
+
+The check holds them to the record's own expansion (`src/record.rs`), pure functions that
+`tests/golden/curve_record.json` — waeq's rational oracle's 211 golden pages — pin to the
+Python decoder knot for knot. The golden record archive (`tests/golden/record.waeq`,
+written by `tools/make_record_golden.py` from the Python encoder) carries every width
+through every kernel: 4-bit pages that keep rows inside pages, whole-page and
+two-and-a-half-page runs of 3 to 6 bits, 7 and 8 bits and pages of 64 for the generic one,
+a hybrid trajectory whose basis tensors carry records and a mixed one beside float16 knots,
+two small tensors that fall back to float16 knots, and pages whose maximum is 0 (rows
+zeroed, whose record is zeros and whose eight knots are 0x0000). Its `record.json` says
+which tensors keep records and which kernel each goes to, with the SHA-256 of the Python
+decoder's every tensor — hashes the CPU decoder cannot check until it reads records.
+Against a real archive too it holds: the 1.5B at 4 bits with records (`WOEQ_HIP_ARCHIVE`)
+checks clean, 24 tensors of it.
+
 The next page's knot value is read with a page's other loads, after its barrier, and is
 turned into a value only after the page's products. Converted where it was read, it was
 waited for on the spot: a knot value is read once and never sits in a cache, so every wave
@@ -397,7 +428,8 @@ rest is the same arithmetic on it.
 | `src/bits.rs`, `src/convert.rs` | bit unpacking; casts that match torch |
 | `src/lookup.rs` | the table lookup of a page's coordinates: AVX-512, AVX2 or NEON where the CPU has them, else one at a time |
 | `src/parallel.rs` | spreading page chunks over threads |
-| `src/pages.rs` | the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place |
+| `src/pages.rs` | the page-coded tensors of an archive and where their pages lie, for a backend that reads them in place; the page curve records in `y_knots`' place among them |
+| `src/record.rs` | the page curve record: a page's eight float16 knots out of its 67, 73 or 35 bits, as pure functions over the bitstream |
 | `src/hip/`, `build.rs` | multiplying from those pages on a GPU through HIP, behind the `hip` feature; `hipcc` compiles the kernels only with it |
 | `examples/hip_bench.rs` | the kernels checked and measured on an archive, with the guard a display's GPU asks for |
 | `src/nn.rs` | what goes around the products on the CPU: a norm, the rotary position, a position's attention over a cache, a gated unit, and an exponential a loop can widen |
@@ -409,16 +441,21 @@ rest is the same arithmetic on it.
 | `tools/build_python.sh` | builds the module into `target/python/` |
 | `tools/archive_hashes.py`, `tools/check_binding.py` | the same tensors decoded by the Python package, by the command line and by the module |
 | `tools/make_golden.py` | regenerates `tests/golden/` with the Python package |
+| `tools/make_record_golden.py` | regenerates the record golden files with the Python package: `tests/golden/record.waeq` (an archive the encoder wrote with `--curve-record` widths), `curve_record.json` (waeq's own golden pages for the record) and `record.json` |
 
 ## Regenerating the golden files
 
 ```bash
 PYTHONPATH=/path/to/waeq/src python3 tools/make_golden.py
+PYTHONPATH=/path/to/waeq/src python3 tools/make_record_golden.py   # a waeq that writes curve records
 cargo test --release
 ```
 
 The tool writes the primitives, `fit.json` (pages the Python fit has fitted),
 `small.waeq`, and `checkpoint/` with `checkpoint.waeq`: a tiny model, and the archive
 the Python encoder writes from it, which the Rust encoder has to write again to the byte.
+The record tool writes the record archive and its golden files beside them; it reads
+waeq's `tests/data/curve_record_golden.json` (another checkout of the package takes
+`WAEQ_DIR`), and the archive asks for a waeq whose encoder keeps curve records.
 
 MIT licensed, like `waeq`.

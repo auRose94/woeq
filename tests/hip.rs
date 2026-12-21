@@ -37,6 +37,77 @@ fn the_kernels_match_the_decoder_on_the_golden_archive() {
     assert!(report.is_clean(), "{report}");
 }
 
+/// The record archive's tensors, on a `Matmul`, given to `with` with the set and its
+/// indices.
+fn on_record(with: impl FnOnce(&PageSet, &mut Matmul, &[u32])) {
+    let archive = Archive::open(golden("record.waeq")).unwrap();
+    let device = Device::new().expect("a HIP device");
+    let mapped = device.map(archive.path()).unwrap();
+    let set = page_tensors(&archive).unwrap();
+    assert!(
+        !set.records.is_empty(),
+        "the record archive lists no records"
+    );
+    let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
+    let indices: Vec<u32> = (0..set.tensors.len() as u32).collect();
+    with(&set, &mut matmul, &indices);
+}
+
+/// What `record.json` says the tool encoded: the tensors, their widths and their kernels.
+fn record_json() -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(golden("record.json")).expect("record.json"))
+        .expect("record.json parses")
+}
+
+#[test]
+fn the_kernels_match_the_record_expansion_on_the_record_archive() {
+    let archive = Archive::open(golden("record.waeq")).unwrap();
+    let device = Device::new().expect("a HIP device");
+    let mapped = device.map(archive.path()).unwrap();
+    let set = page_tensors(&archive).unwrap();
+    let mut matmul = Matmul::new(&mapped, &set, archive.payload_start()).unwrap();
+    // Every tensor of the archive, however it keeps its curves: the record tensors go
+    // against the record's own expansion (the CPU decoder cannot read them yet), the
+    // fallbacks against the decoder.
+    let report = check(&archive, &mut matmul, usize::MAX, CHECK_LIMIT).unwrap();
+    eprintln!("the record archive: {report}");
+    let want = record_json();
+    assert_eq!(
+        report.tensors,
+        want["tensors"].as_array().unwrap().len(),
+        "every tensor of the archive takes part"
+    );
+    assert!(report.is_clean(), "{report}");
+    // Every kernel the archive was shaped for took a record tensor: the generic one on
+    // the widths and shapes the others do not take, the published one on the 4-bit pages
+    // that do not fill their runs, and the one for runs of rows on the rest.
+    let mut kernels = std::collections::BTreeMap::new();
+    for (i, want) in want["tensors"].as_array().unwrap().iter().enumerate() {
+        if want["curve_record"].as_u64().unwrap() != 0 {
+            let name = &set.tensors[i];
+            let kernel = if name.tiled() {
+                "tiled"
+            } else if name.published() {
+                "published"
+            } else {
+                "generic"
+            };
+            assert_eq!(
+                want["kernel"].as_str().unwrap(),
+                kernel,
+                "{} takes the kernel the tool says",
+                name.name
+            );
+            *kernels.entry(kernel).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(
+        kernels.len(),
+        3,
+        "record tensors go to all three kernels: {kernels:?}"
+    );
+}
+
 #[test]
 fn the_kernels_match_the_decoder_on_a_named_archive() {
     let Ok(path) = std::env::var("WOEQ_HIP_ARCHIVE") else {
@@ -441,6 +512,84 @@ fn the_outputs_of_a_batch_lie_where_their_places_say() {
             }
             place += rows;
         }
+    });
+}
+
+/// A batch on the record archive, every input's product the bits of its own: the kernels
+/// for a batch read the knots' records as their one-input kernels do. Whole tiles and
+/// short ones, a block a tile and a block for them all.
+#[test]
+fn a_batch_on_the_record_archive_gives_every_input_the_bits_of_its_product_alone() {
+    on_record(|_set, matmul, indices| {
+        for (aim, batch) in [(0usize, 1usize), (0, 7), (1, 9), (0, 17)] {
+            if aim > 0 {
+                matmul.set_batch_aim(aim);
+            }
+            for dtype in [OutDtype::Float32, OutDtype::BFloat16] {
+                let inputs = batch_inputs(matmul, indices, batch);
+                let mut alone = Vec::new();
+                for (c, _) in inputs[0].iter().enumerate() {
+                    for (t, &i) in indices.iter().enumerate() {
+                        matmul.set_input(i as usize, &inputs[t][c]);
+                    }
+                    matmul.multiply(indices, dtype).unwrap();
+                    alone.push(
+                        indices
+                            .iter()
+                            .map(|&i| matmul.output(i as usize).to_vec())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                for (t, &i) in indices.iter().enumerate() {
+                    matmul.set_inputs(i as usize, &inputs[t].concat());
+                }
+                matmul.poison_batch_outputs().unwrap();
+                matmul.multiply_batch(indices, dtype).unwrap();
+                let places = matmul.batch_places(indices);
+                for (c, want) in alone.iter().enumerate() {
+                    let got: Vec<Vec<f32>> = indices
+                        .iter()
+                        .enumerate()
+                        .map(|(t, &i)| {
+                            let rows = matmul.tensors()[i as usize].rows() as usize;
+                            matmul.batch_outputs(c, places[t], rows).to_vec()
+                        })
+                        .collect();
+                    assert!(
+                        same_bits(want, &got),
+                        "a batch of {batch} as {dtype:?}, aimed at {aim} block, input {c} differs"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Rows read apart from a record tensor, whose records are a bit a page and no byte a
+/// page: what the job's stream skips stays a count of bits.
+#[test]
+fn a_row_range_of_a_record_tensor_decodes_as_its_slice() {
+    on_record(|set, matmul, indices| {
+        let dtype = OutDtype::BFloat16;
+        let found = indices.iter().copied().find(|&i| {
+            let t = &matmul.tensors()[i as usize];
+            set.record(i as usize).is_some() && t.cols() % t.page_size as u64 == 0 && t.rows() >= 3
+        });
+        let Some(i) = found else {
+            eprintln!("the record archive has no record tensor of whole-page rows: none read");
+            return;
+        };
+        let (cols, rows) = (
+            matmul.tensors()[i as usize].cols() as usize,
+            matmul.tensors()[i as usize].rows(),
+        );
+        let whole = matmul.decode(i as usize, dtype).unwrap();
+        let part = matmul.rows(i as usize, 1, 2, dtype).unwrap();
+        assert!(same_bits(
+            std::slice::from_ref(&whole[cols..3 * cols].to_vec()),
+            std::slice::from_ref(&part)
+        ));
+        assert!(matmul.rows(i as usize, rows - 1, 2, dtype).is_err());
     });
 }
 

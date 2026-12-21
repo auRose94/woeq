@@ -606,13 +606,12 @@ fn bench(
     rate: f64,
 ) {
     let indices = token_indices(set, kind, limit);
-    let sum = |select: fn(&PageTensor) -> u64| {
-        indices
-            .iter()
-            .map(|&i| select(&set.tensors[i as usize]))
-            .sum::<u64>()
-    };
-    let (bytes, elements) = (sum(|t| t.bytes()), sum(|t| t.numel()));
+    // A tensor's curves are its knot values, or a record tensor's records with their tables.
+    let bytes: u64 = indices.iter().map(|&i| set.bytes(i as usize)).sum();
+    let elements: u64 = indices
+        .iter()
+        .map(|&i| set.tensors[i as usize].numel())
+        .sum();
     let mut groups: BTreeMap<Option<u32>, Vec<u32>> = BTreeMap::new();
     for &i in &indices {
         groups

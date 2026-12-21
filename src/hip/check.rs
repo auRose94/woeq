@@ -1,14 +1,18 @@
-//! The kernels against the CPU decoder.
+//! The kernels against the CPU decoder — and, for a tensor whose curves are page records,
+//! against the record's own expansion ([crate::record], held to waeq's golden pages),
+//! which stands in for the decoder until it reads records.
 
 use std::fmt;
 use std::time::Instant;
 
+use crate::bits;
 use crate::container::Archive;
 use crate::convert::{Bf16, F16};
 use crate::decode::{DecodeOptions, decode_named};
 use crate::dtype::OutDtype;
 use crate::error::Result;
-use crate::pages::PageTensor;
+use crate::pages::{PageRecord, PageTensor};
+use crate::record::{self, Layout};
 use crate::spline::PageCurve;
 use crate::tensor::{Tensor, view_ref};
 
@@ -121,15 +125,122 @@ fn reference_product(weights: &[f32], input: &[f32], rows: usize) -> Vec<f64> {
         .collect()
 }
 
+/// The layout of a tensor's records, as its [PageRecord] holds it.
+fn layout_of(record: &PageRecord) -> Layout {
+    Layout {
+        width: record.width,
+        curves: record.curves,
+        inner_bits: record.inner_bits,
+    }
+}
+
+/// A record tensor's table of curves and the steps of its six inner knots.
+fn record_tables(archive: &Archive, record: &PageRecord) -> Result<(Vec<i16>, Vec<u8>)> {
+    let templates = archive.read_array(&record.curve_templates)?;
+    let templates: Vec<i16> = view_ref::<i16>(&templates).to_vec();
+    let steps = archive.read_array(&record.curve_steps)?;
+    Ok((templates, steps))
+}
+
+/// The knots of a tensor's first page as float32: its float16 knot values, or — when its
+/// curves are records — the expansion of its first record, which the CPU decoder cannot
+/// read yet and [crate::record] gives.
+fn first_page_knots(
+    archive: &Archive,
+    tensor: &PageTensor,
+    record: Option<&PageRecord>,
+) -> Result<Vec<f32>> {
+    match record {
+        None => {
+            let mut bytes = vec![0u8; tensor.knots * 2];
+            archive.read_slice(&tensor.y_knots, 0, &mut bytes)?;
+            Ok(view_ref::<F16>(&bytes).iter().map(|v| v.to_f32()).collect())
+        }
+        Some(record) => {
+            let layout = layout_of(record);
+            let mut stream = vec![0u8; record::stream_bytes(1, record.width)];
+            archive.read_slice(&record.knot_records, 0, &mut stream)?;
+            let (templates, steps) = record_tables(archive, record)?;
+            let bits = record::page_knots(
+                &record::page_fields(&stream, 0, layout),
+                &templates,
+                &steps,
+                layout,
+            )?;
+            Ok(bits.iter().map(|b| F16(*b).to_f32()).collect())
+        }
+    }
+}
+
 /// The levels of a tensor's first page as the CPU curve gives them.
-fn page_levels(archive: &Archive, tensor: &PageTensor, curve: &PageCurve) -> Result<Vec<f32>> {
-    let mut bytes = vec![0u8; tensor.knots * 2];
-    archive.read_slice(&tensor.y_knots, 0, &mut bytes)?;
-    let knots: Vec<f32> = view_ref::<F16>(&bytes).iter().map(|v| v.to_f32()).collect();
+fn page_levels(
+    archive: &Archive,
+    tensor: &PageTensor,
+    record: Option<&PageRecord>,
+    curve: &PageCurve,
+) -> Result<Vec<f32>> {
+    let knots = first_page_knots(archive, tensor, record)?;
     let mut work = vec![0.0; 2 * tensor.knots];
     let mut levels = vec![0.0; curve.num_levels()];
     curve.level_values(&knots, &mut work, &mut levels)?;
     Ok(levels)
+}
+
+/// The tensor's values as float32 with its levels rounded to `dtype`: the CPU decoder's,
+/// when it reads the tensor. When its curves are records, from the record's expansion: the
+/// knots as [crate::record] gives them, the levels as the curve evaluates them, gathered
+/// from the coordinates as the decoder gathers them — the same chain the kernels run,
+/// each piece of it held to the Python decoder's bits by the golden files.
+fn decoded_values(
+    archive: &Archive,
+    tensor: &PageTensor,
+    record: Option<&PageRecord>,
+    curve: &PageCurve,
+    name: &str,
+    dtype: OutDtype,
+) -> Result<Vec<f32>> {
+    let Some(record) = record else {
+        return Ok(floats(&decode_named(
+            archive,
+            name,
+            &DecodeOptions::new(dtype),
+        )?));
+    };
+    let layout = layout_of(record);
+    let stream = archive.read_array(&record.knot_records)?;
+    let (templates, steps) = record_tables(archive, record)?;
+    let knots = record::knot_bits(&stream, tensor.num_pages, &templates, &steps, layout)?;
+    let numel = tensor.numel() as usize;
+    let mut values = vec![0.0f32; numel];
+    let mut work = vec![0.0; 2 * curve.knots()];
+    let mut levels = vec![0.0; curve.num_levels()];
+    let mut table = vec![0.0f32; curve.num_levels()];
+    let mut fields = vec![0u8; tensor.page_size];
+    let packed = archive.read_array(&tensor.packed_idx)?;
+    for page in 0..tensor.num_pages {
+        let knots: Vec<f32> = knots[page].iter().map(|b| F16(*b).to_f32()).collect();
+        curve.level_values(&knots, &mut work, &mut levels)?;
+        for (slot, value) in table.iter_mut().zip(&levels) {
+            *slot = match dtype {
+                OutDtype::Float16 => F16::from_f32(*value).to_f32(),
+                OutDtype::BFloat16 => Bf16::from_f32(*value).to_f32(),
+                _ => *value,
+            };
+        }
+        bits::unpack_range(
+            &packed,
+            page * tensor.page_size,
+            tensor.page_size,
+            tensor.bits,
+            &mut fields,
+        )?;
+        let base = page * tensor.page_size;
+        let take = tensor.page_size.min(numel - base);
+        for (slot, field) in values[base..base + take].iter_mut().zip(&fields[..take]) {
+            *slot = table[*field as usize & (curve.num_levels() - 1)];
+        }
+    }
+    Ok(values)
 }
 
 /// The larger of two errors, a not-a-number over any number: a maximum would pass it over.
@@ -183,7 +294,7 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
         .collect();
     let step = (candidates.len() / sample).max(1);
     for index in candidates.into_iter().step_by(step).take(sample) {
-        let (name, cols, rows, published, tiled, whole_rows) = {
+        let (name, cols, rows, published, tiled, whole_rows, record) = {
             let t = &matmul.tensors()[index];
             (
                 t.name.clone(),
@@ -192,18 +303,27 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
                 t.published(),
                 t.tiled(),
                 t.tiled() && t.run_rows() == Some(1),
+                matmul.record(index).cloned(),
             )
         };
         let input = pattern(cols);
         matmul.set_input(index, &input);
 
-        // The decode, against the CPU decoder's bytes.
+        // The decode, against the CPU decoder's bytes — or, for a record tensor, against
+        // the record's own expansion, which stands in for the decoder here.
         let mut weights = Vec::new();
         for dtype in [OutDtype::Float32, OutDtype::Float16, OutDtype::BFloat16] {
             let started = Instant::now();
             let got = matmul.decode(index, dtype)?;
             report.slowest_launch = report.slowest_launch.max(started.elapsed().as_secs_f64());
-            let want = floats(&decode_named(archive, &name, &DecodeOptions::new(dtype))?);
+            let want = decoded_values(
+                archive,
+                &matmul.tensors()[index],
+                record.as_ref(),
+                matmul.curve(index),
+                &name,
+                dtype,
+            )?;
             if same_bits(&got, &want) {
                 if dtype == OutDtype::Float32 {
                     weights = want;
@@ -301,7 +421,12 @@ pub fn check(archive: &Archive, matmul: &mut Matmul, sample: usize, limit: u64) 
 
         // The published kernel's table for the first page, against the curve.
         if published {
-            let levels = page_levels(archive, &matmul.tensors()[index], matmul.curve(index));
+            let levels = page_levels(
+                archive,
+                &matmul.tensors()[index],
+                record.as_ref(),
+                matmul.curve(index),
+            );
             if !same_bits(&matmul.table(index, 0)?, &levels?) {
                 report.tables.push(name.clone());
             }

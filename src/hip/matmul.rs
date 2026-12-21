@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::dtype::OutDtype;
 use crate::error::{Error, Result};
-use crate::pages::{PageSet, PageTensor};
+use crate::pages::{PageRecord, PageSet, PageTensor};
 use crate::spline::PageCurve;
 
 use super::device::{DeviceMemory, MappedArchive, Shared};
@@ -57,6 +57,14 @@ pub(crate) fn tiles_a_block(blocks: u64, tiles: u64, aimed: usize) -> u64 {
 struct Placed {
     packed: *const u8,
     knots: *const u16,
+    /// The tensor's curve records and their tables, when its curves are records; null
+    /// otherwise, and the numbers under it 0.
+    records: *const u8,
+    templates: *const i16,
+    steps: *const u8,
+    rec_bits: i32,
+    curve_bits: i32,
+    inner_bits: i32,
     /// Offsets into the inputs and the outputs, in floats.
     input: i64,
     output: i64,
@@ -223,14 +231,51 @@ impl<'a> Matmul<'a> {
                     curve.num_levels()
                 )));
             }
+            // A record is written only for a page of eight knots, which is what the kernels'
+            // exchange over the eight lanes of a group asks of it.
+            if set.records.contains_key(&tensor.name) && curve.knots() != 8 {
+                return Err(Error::Unsupported(format!(
+                    "{} on the GPU: its curves are records, and a record needs a curve of eight knots",
+                    tensor.name
+                )));
+            }
         }
         let base = unsafe { archive.base().add(payload_start as usize) };
         let mut placed = Vec::with_capacity(set.tensors.len());
         let (mut input, mut output, mut unit) = (0i64, 0i64, 0i64);
-        for tensor in &set.tensors {
+        for (index, tensor) in set.tensors.iter().enumerate() {
+            // The curve records and their tables, when the curves are records; the knot
+            // values are float16 as they lie otherwise.
+            let (knots, records, templates, steps, rec_bits, curve_bits, inner_bits) =
+                match set.record(index) {
+                    Some(record) => (
+                        std::ptr::null::<u16>(),
+                        unsafe { base.add(record.knot_records.offset as usize) },
+                        unsafe { base.add(record.curve_templates.offset as usize) }.cast::<i16>(),
+                        unsafe { base.add(record.curve_steps.offset as usize) },
+                        record.width as i32,
+                        (record.width - 25 - 6 * record.inner_bits) as i32,
+                        record.inner_bits as i32,
+                    ),
+                    None => (
+                        unsafe { base.add(tensor.y_knots.offset as usize) }.cast::<u16>(),
+                        std::ptr::null::<u8>(),
+                        std::ptr::null::<i16>(),
+                        std::ptr::null::<u8>(),
+                        0,
+                        0,
+                        0,
+                    ),
+                };
             placed.push(Placed {
                 packed: unsafe { base.add(tensor.packed_idx.offset as usize) },
-                knots: unsafe { base.add(tensor.y_knots.offset as usize) }.cast::<u16>(),
+                knots,
+                records,
+                templates,
+                steps,
+                rec_bits,
+                curve_bits,
+                inner_bits,
                 input,
                 output,
                 unit,
@@ -899,6 +944,11 @@ impl<'a> Matmul<'a> {
         &self.set.curves[self.set.tensors[index].curve]
     }
 
+    /// The page curve record of tensor `index`, when its curves are records.
+    pub(crate) fn record(&self, index: usize) -> Option<&'a PageRecord> {
+        self.set.record(index)
+    }
+
     /// [Matmul::launch_with] with one kernel for all of `indices`, then [Matmul::wait]. The
     /// check, which compares the kernels, gives each its own tensors.
     pub(crate) fn multiply_with(
@@ -1101,6 +1151,13 @@ impl<'a> Matmul<'a> {
             round_mode,
             row_step: tensor.run_rows().unwrap_or(1) as i32,
             curve: unsafe { self.curve_table().add(tensor.curve) },
+            records: placed.records,
+            templates: placed.templates,
+            steps: placed.steps,
+            rec_at: 0,
+            rec_bits: placed.rec_bits,
+            curve_bits: placed.curve_bits,
+            inner_bits: placed.inner_bits,
         }
     }
 
@@ -1141,7 +1198,14 @@ impl<'a> Matmul<'a> {
             job.packed
                 .add((first_page * page * tensor.bits as u64 / 8) as usize)
         };
-        job.knots = unsafe { job.knots.add((first_page * tensor.knots as u64) as usize) };
+        // A record stream is bit-packed, one record a page at no whole byte: what is skipped
+        // stays a count of bits.
+        job.rec_at = first_page as i64 * job.rec_bits as i64;
+        if !job.records.is_null() {
+            job.knots = null_mut();
+        } else {
+            job.knots = unsafe { job.knots.add((first_page * tensor.knots as u64) as usize) };
+        }
         job.numel = numel as i64;
         job.pages = pages as i64;
         unsafe { write(self.jobs.host.cast::<Job>().add(slot * self.slot_jobs), job) };
